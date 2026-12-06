@@ -6,6 +6,7 @@ use crate::mesh::{Chain, Mesh};
 use crate::options::Params;
 use crate::par;
 use crate::preprocess::Raster;
+use crate::primitives::{self, Primitive, signed_area2};
 use crate::segment::{NONE, Segmentation};
 
 pub type P = [f32; 2];
@@ -64,6 +65,8 @@ pub struct Shape {
     /// Sorted pinned indices. Open polylines always pin both ends. Empty means periodic.
     pub fixed: Vec<usize>,
     pub curve: Curve,
+    /// Set when a closed chain snapped to a geometric primitive; `curve` is then its outline.
+    pub prim: Option<Primitive>,
 }
 
 impl Shape {
@@ -74,7 +77,8 @@ impl Shape {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Shaping {
-    pub smooth: f32,
+    /// Gaussian fairing sigma, in points (~px).
+    pub sigma: f32,
     pub fit_tol: f32,
     pub corner_cos: f32,
 }
@@ -82,7 +86,7 @@ pub struct Shaping {
 impl Shaping {
     pub fn from_params(p: &Params) -> Self {
         Self {
-            smooth: p.smooth,
+            sigma: 0.4 + 2.5 * p.smooth,
             fit_tol: p.fit_tol,
             corner_cos: p.corner_cos,
         }
@@ -111,8 +115,36 @@ pub fn shape_all(
             (Some(a), Some(b)) => subpixel(c, &lattice, seg, raster, a, b),
             _ => lattice,
         };
+        if c.closed
+            && let Some(prim) = primitives::detect(&target)
+        {
+            return snapped(prim, signed_area2(&target) > 0.0);
+        }
         shape_polyline(target, c.closed, s)
     })
+}
+
+/// A primitive as a periodic shape, densely sampled so it can still be offset and refit.
+fn snapped(prim: Primitive, clockwise: bool) -> Shape {
+    let curve = prim.curve(clockwise);
+    let mut points = Vec::new();
+    let mut from = curve.start;
+    for seg in &curve.segs {
+        let bz = match *seg {
+            Seg::Line(p) => [from, from, p, p],
+            Seg::Cubic(a, b, p) => [from, a, b, p],
+        };
+        for k in 0..16 {
+            points.push(bezier(&bz, k as f32 / 16.0));
+        }
+        from = seg.end();
+    }
+    Shape {
+        points,
+        fixed: Vec::new(),
+        curve,
+        prim: Some(prim),
+    }
 }
 
 /// Moves each interior lattice vertex along its normal onto the 50% crossing between the two
@@ -160,6 +192,23 @@ fn subpixel(
         let bottom = field(x0, y0 + 1) * (1.0 - tx) + field(x0 + 1, y0 + 1) * tx;
         top * (1.0 - ty) + bottom * ty
     };
+    // Projection of an own-region pixel; `None` for third regions and outside the image.
+    let own = |px: i64, py: i64| -> Option<f32> {
+        if px < 0 || py < 0 || px >= w || py >= h {
+            return None;
+        }
+        let id = seg.at(px, py);
+        if id != c.left && id != c.right {
+            return None;
+        }
+        let p = raster.rgb[(py * w + px) as usize];
+        let d = [
+            p[0] as f32 - ca[0],
+            p[1] as f32 - ca[1],
+            p[2] as f32 - ca[2],
+        ];
+        Some(((d[0] * axis[0] + d[1] * axis[1] + d[2] * axis[2]) / len2).clamp(0.0, 1.0))
+    };
     const STEP: f32 = 0.125;
     const REACH: i32 = 6;
     let n = lattice.len();
@@ -182,6 +231,10 @@ fn subpixel(
         }
         // Right-hand normal points into the right region, where the projection rises to 1.
         let nrm = [-t[1] / tl, t[0] / tl];
+        if let Some(p) = coverage_crossing(lattice[i], nrm, &own) {
+            out[i] = p;
+            continue;
+        }
         let at = |s: f32| sample(lattice[i][0] + nrm[0] * s, lattice[i][1] + nrm[1] * s);
         let mut best: Option<f32> = None;
         let mut prev = at(-(REACH as f32) * STEP);
@@ -203,6 +256,53 @@ fn subpixel(
     out
 }
 
+/// Pixels on each side of a lattice vertex summed by `coverage_crossing`.
+const COVERAGE_REACH: i64 = 2;
+
+/// Edge crossing at a lattice vertex from box-filter coverage. Across a straight anti-aliased
+/// edge, the summed coverage of a pixel column (for mostly horizontal edges; rows otherwise)
+/// equals the exact height of the edge at the column center, whatever the slope's stair
+/// pattern. The two columns beside the vertex are averaged to place the edge at its lattice
+/// x. Third-region pixels count as pure on their side. `None` when the estimate strays more
+/// than a pixel, e.g. across a line thinner than the window.
+fn coverage_crossing(v: P, nrm: P, own: &impl Fn(i64, i64) -> Option<f32>) -> Option<P> {
+    let horizontal = nrm[1].abs() >= nrm[0].abs();
+    // Unit step across the edge toward the right region (where coverage is 1).
+    let toward_b = if horizontal {
+        nrm[1] > 0.0
+    } else {
+        nrm[0] > 0.0
+    };
+    let (vx, vy) = (v[0] as i64, v[1] as i64);
+    let mut total = 0.0;
+    for side in [-1, 0] {
+        let mut a_extent = 0.0;
+        for k in -COVERAGE_REACH..COVERAGE_REACH {
+            let (px, py) = if horizontal {
+                (vx + side, vy + k)
+            } else {
+                (vx + k, vy + side)
+            };
+            // Pixels before the vertex lie on the left region's side when b is further along.
+            let before = k < 0;
+            let expected = if before == toward_b { 0.0 } else { 1.0 };
+            let t = own(px, py).unwrap_or(expected);
+            a_extent += if toward_b { 1.0 - t } else { t };
+        }
+        total += a_extent;
+    }
+    let edge = (if horizontal { vy } else { vx }) as f32 - COVERAGE_REACH as f32 + total / 2.0;
+    let base = if horizontal { v[1] } else { v[0] };
+    if (edge - base).abs() > 1.0 {
+        return None;
+    }
+    Some(if horizontal {
+        [v[0], edge]
+    } else {
+        [edge, v[1]]
+    })
+}
+
 /// Pins corners, smooths between pins, and fits cubics. Closed chains with corners are
 /// rotated to start on a corner and closed explicitly.
 pub fn shape_polyline(mut pts: Vec<P>, closed: bool, s: Shaping) -> Shape {
@@ -221,13 +321,13 @@ pub fn shape_polyline(mut pts: Vec<P>, closed: bool, s: Shaping) -> Shape {
         fixed.push(pts.len() - 1);
         fixed.dedup();
     }
-    let target = pts.clone();
-    smooth(&mut pts, &target, &fixed, s.smooth);
+    smooth(&mut pts, &fixed, s.sigma);
     let curve = fit(&pts, &fixed, s.fit_tol);
     Shape {
         points: pts,
         fixed,
         curve,
+        prim: None,
     }
 }
 
@@ -272,25 +372,42 @@ fn turn_cos(pts: &[P], i: usize, r: f32, closed: bool) -> f32 {
     }
 }
 
-/// Indices whose turn is sharp at both a fine and a coarse scale, after non-maximum suppression.
+/// Arm lengths (px) of the fine and coarse turn measurements used for corner detection.
+const CORNER_ARMS: [f32; 2] = [3.0, 7.0];
+
+/// Macroscopic corners: turns sharp at both arm scales whose angle does not keep growing with
+/// the arm (an arc of radius `R` turns by `s / R`, so its angle doubles when the arm doubles,
+/// while a true corner turns by the same angle at every scale). Lattice stairs and pixel-scale
+/// bumps are too small to stay sharp at the coarse arm. Survivors pass non-maximum suppression
+/// over the coarse arm length.
 fn corners(pts: &[P], closed: bool, thr: f32) -> Vec<usize> {
     let n = pts.len();
     if n < 5 {
         return Vec::new();
     }
+    let min_angle = thr.clamp(-1.0, 1.0).acos();
     let score: Vec<f32> = (0..n)
-        .map(|i| turn_cos(pts, i, 1.5, closed).max(turn_cos(pts, i, 3.5, closed)))
+        .map(|i| {
+            let fine = turn_cos(pts, i, CORNER_ARMS[0], closed)
+                .clamp(-1.0, 1.0)
+                .acos();
+            let coarse = turn_cos(pts, i, CORNER_ARMS[1], closed)
+                .clamp(-1.0, 1.0)
+                .acos();
+            if coarse > 1.25 * fine + 0.05 {
+                0.0
+            } else {
+                fine.min(coarse)
+            }
+        })
         .collect();
+    let window = CORNER_ARMS[1].ceil() as isize;
     let mut out = Vec::new();
     for i in 0..n {
-        if score[i] >= thr {
+        if score[i] <= min_angle {
             continue;
         }
-        let window = 3isize;
         let is_max = (-window..=window).all(|o| {
-            if o == 0 {
-                return true;
-            }
             let j = i as isize + o;
             let j = if closed {
                 j.rem_euclid(n as isize) as usize
@@ -299,7 +416,7 @@ fn corners(pts: &[P], closed: bool, thr: f32) -> Vec<usize> {
             } else {
                 j as usize
             };
-            score[i] < score[j] || (score[i] == score[j] && o > 0)
+            j == i || score[i] > score[j] || (score[i] == score[j] && o > 0)
         });
         if is_max {
             out.push(i);
@@ -308,45 +425,60 @@ fn corners(pts: &[P], closed: bool, thr: f32) -> Vec<usize> {
     out
 }
 
-const TAUBIN_LAMBDA: f32 = 0.6307;
-const TAUBIN_MU: f32 = -0.6732;
-
-/// Taubin lambda/mu smoothing with a light tether to the measured points. Pinned indices stay put.
-fn smooth(pts: &mut [P], target: &[P], fixed: &[usize], amount: f32) {
+/// Fairs the polyline between pinned indices with a twiced Gaussian (`2 G(p) - G(G(p))`):
+/// stairs and pixel wobble shorter than a few sigma vanish, while the twicing cancels the
+/// shrinkage plain Gaussian smoothing causes on curves. Open spans extend past their pinned
+/// ends by point reflection, which keeps the ends fixed and straight runs straight.
+fn smooth(pts: &mut [P], fixed: &[usize], sigma: f32) {
     let n = pts.len();
-    if n < 3 {
+    if n < 3 || sigma < 0.05 {
         return;
     }
-    let periodic = fixed.is_empty();
-    let mut pinned = vec![false; n];
-    for &i in fixed {
-        pinned[i] = true;
-    }
-    let iters = 1 + (amount * 20.0).round() as usize;
-    let tether = 0.01 + 0.08 * (1.0 - amount);
-    let mut prev = pts.to_vec();
-    for _ in 0..iters {
-        for factor in [TAUBIN_LAMBDA, TAUBIN_MU] {
-            prev.copy_from_slice(pts);
-            for i in 0..n {
-                if pinned[i] {
-                    continue;
-                }
-                let (a, b) = if periodic {
-                    (prev[(i + n - 1) % n], prev[(i + 1) % n])
-                } else {
-                    (prev[i - 1], prev[i + 1])
-                };
-                for k in 0..2 {
-                    pts[i][k] = prev[i][k] + factor * ((a[k] + b[k]) * 0.5 - prev[i][k]);
-                }
+    let radius = (3.0 * sigma).ceil() as isize;
+    let kernel: Vec<f32> = (-radius..=radius)
+        .map(|d| (-(d * d) as f32 / (2.0 * sigma * sigma)).exp())
+        .collect();
+    let norm: f32 = kernel.iter().sum();
+    let blur = |src: &[P], periodic: bool| -> Vec<P> {
+        let m = src.len() as isize;
+        let at = |k: isize| -> P {
+            if periodic {
+                src[k.rem_euclid(m) as usize]
+            } else if k < 0 {
+                sub(scale(src[0], 2.0), src[(-k).min(m - 1) as usize])
+            } else if k >= m {
+                let last = src[(m - 1) as usize];
+                sub(scale(last, 2.0), src[(2 * (m - 1) - k).max(0) as usize])
+            } else {
+                src[k as usize]
             }
-        }
-        for i in 0..n {
-            if !pinned[i] {
-                for k in 0..2 {
-                    pts[i][k] += tether * (target[i][k] - pts[i][k]);
+        };
+        (0..m)
+            .map(|i| {
+                if !periodic && (i == 0 || i == m - 1) {
+                    return src[i as usize];
                 }
+                let mut acc = [0.0, 0.0];
+                for (o, &wt) in (-radius..=radius).zip(&kernel) {
+                    acc = add(acc, scale(at(i + o), wt));
+                }
+                scale(acc, 1.0 / norm)
+            })
+            .collect()
+    };
+    let twice = |span: &mut [P], periodic: bool| {
+        let g = blur(span, periodic);
+        let gg = blur(&g, periodic);
+        for ((p, a), b) in span.iter_mut().zip(&g).zip(&gg) {
+            *p = sub(scale(*a, 2.0), *b);
+        }
+    };
+    if fixed.is_empty() {
+        twice(pts, true);
+    } else {
+        for w in fixed.windows(2) {
+            if w[1] > w[0] + 1 {
+                twice(&mut pts[w[0]..=w[1]], false);
             }
         }
     }
@@ -356,17 +488,12 @@ fn smooth(pts: &mut [P], target: &[P], fixed: &[usize], amount: f32) {
 pub fn fit(pts: &[P], fixed: &[usize], tol: f32) -> Curve {
     let mut segs = Vec::new();
     if fixed.is_empty() {
-        let n = pts.len();
         let mut closed = pts.to_vec();
         closed.push(pts[0]);
-        let t = normalize(sub(
-            pts[TANGENT_REACH.min(n - 1)],
-            pts[n - TANGENT_REACH.min(n - 1)],
-        ));
-        fit_span(&closed, Some(t), Some([-t[0], -t[1]]), tol, &mut segs);
+        fit_span(&closed, true, tol, &mut segs);
     } else {
         for w in fixed.windows(2) {
-            fit_span(&pts[w[0]..=w[1]], None, None, tol, &mut segs);
+            fit_span(&pts[w[0]..=w[1]], false, tol, &mut segs);
         }
     }
     merge_collinear(pts[0], &mut segs);
@@ -417,16 +544,79 @@ fn line_tol(tol: f32) -> f32 {
     (tol * 0.6).min(0.35)
 }
 
-fn fit_span(d: &[P], t1: Option<P>, t2: Option<P>, tol: f32, out: &mut Vec<Seg>) {
+/// Fits one span greedily: each cubic reaches as far along the points as it can while it
+/// stays within tolerance (gallop, then binary search). Interior joints take the tangent of the
+/// faired points there on both sides, so the span is G1 throughout; at pinned ends (corners,
+/// junctions) the handles are free. A periodic span is G1 where it closes, too.
+fn fit_span(d: &[P], periodic: bool, tol: f32, out: &mut Vec<Seg>) {
     let n = d.len();
     let (a, b) = (d[0], d[n - 1]);
-    if n <= 2 || (dist(a, b) > 1e-6 && d.iter().all(|&p| seg_dist(p, a, b) <= line_tol(tol))) {
+    if n <= 2
+        || (!periodic && dist(a, b) > 1e-6 && d.iter().all(|&p| seg_dist(p, a, b) <= line_tol(tol)))
+    {
         out.push(Seg::Line(b));
         return;
     }
-    let t1 = t1.unwrap_or_else(|| end_tangent(d, false));
-    let t2 = t2.unwrap_or_else(|| end_tangent(d, true));
-    fit_cubic(d, t1, t2, tol * tol, 0, out);
+    // Forward unit tangent of the faired points at index i, when the joint there is smooth.
+    let joint = |i: usize| -> Option<P> {
+        if i == 0 || i == n - 1 {
+            let r = JOINT_REACH.min((n - 1) / 2);
+            return periodic.then(|| normalize(sub(d[r], d[n - 1 - r])));
+        }
+        let r = JOINT_REACH.min(i).min(n - 1 - i);
+        Some(normalize(sub(d[i + r], d[i - r])))
+    };
+    let mut s = 0;
+    while s < n - 1 {
+        let t_start = joint(s);
+        let attempt = |e: usize| fit_one(&d[s..=e], t_start, joint(e).map(|t| [-t[0], -t[1]]), tol);
+        let mut good = (s + 1, None);
+        let mut step = 4;
+        let mut bad = None;
+        loop {
+            let e = (s + step).min(n - 1);
+            match attempt(e) {
+                Some(f) => {
+                    good = (e, Some(f));
+                    if e == n - 1 {
+                        break;
+                    }
+                    step *= 2;
+                }
+                None => {
+                    bad = Some(e);
+                    break;
+                }
+            }
+        }
+        if let Some(mut hi) = bad {
+            let mut lo = good.0;
+            while hi - lo > 1 {
+                let mid = (lo + hi) / 2;
+                match attempt(mid) {
+                    Some(f) => {
+                        lo = mid;
+                        good = (mid, Some(f));
+                    }
+                    None => hi = mid,
+                }
+            }
+        }
+        let (e, fitted) = good;
+        let bz = fitted.unwrap_or_else(|| {
+            let (p, q) = (d[s], d[e]);
+            [p, lerp(p, q, 1.0 / 3.0), lerp(p, q, 2.0 / 3.0), q]
+        });
+        push_cubic(bz, tol, out);
+        s = e;
+    }
+}
+
+/// Points on each side of a joint used for its tangent.
+const JOINT_REACH: usize = 3;
+
+fn lerp(a: P, b: P, t: f32) -> P {
+    add(a, scale(sub(b, a), t))
 }
 
 /// Points used on each side when estimating a tangent from smoothed samples.
@@ -476,47 +666,60 @@ fn bezier_d2(b: &[P; 4], t: f32) -> P {
     ]
 }
 
-/// Schneider-style recursive fit: least-squares handle lengths for fixed end tangents,
-/// Newton-Raphson reparameterization when close, and a split at the worst point otherwise.
-fn fit_cubic(d: &[P], t1: P, t2: P, err2: f32, depth: u32, out: &mut Vec<Seg>) {
+/// One cubic through `d` with free inner control points: linear least squares for the handles,
+/// refined by Newton-Raphson reparameterization. `None` when it misses the max or RMS tolerance.
+fn fit_one(d: &[P], t1: Option<P>, t2: Option<P>, tol: f32) -> Option<[P; 4]> {
     let n = d.len();
-    let (a, b) = (d[0], d[n - 1]);
-    if n == 2 {
-        let l = dist(a, b) / 3.0;
-        push_cubic(
-            [a, add(a, scale(t1, l)), add(b, scale(t2, l)), b],
-            err2.sqrt(),
-            out,
-        );
-        return;
+    if n <= 3 {
+        let t1 = t1.unwrap_or_else(|| end_tangent(d, false));
+        let t2 = t2.unwrap_or_else(|| end_tangent(d, true));
+        return Some(least_squares(d, &chord_params(d), t1, t2));
     }
+    let max2 = (MAX_RATIO * tol).powi(2);
+    let ok = |bz: &[P; 4], u: &[f32]| within(d, bz, u, tol);
     let mut u = chord_params(d);
-    let mut bz = least_squares(d, &u, t1, t2);
-    let (mut worst, mut split) = max_error(d, &bz, &u);
-    if worst <= err2 {
-        push_cubic(bz, err2.sqrt(), out);
-        return;
-    }
-    // Near misses (within 2x tolerance) are usually rescued by a better parameterization.
-    if worst <= err2 * 4.0 {
-        for _ in 0..4 {
-            reparameterize(d, &mut u, &bz);
-            bz = least_squares(d, &u, t1, t2);
-            (worst, split) = max_error(d, &bz, &u);
-            if worst <= err2 {
-                push_cubic(bz, err2.sqrt(), out);
-                return;
-            }
+    let reach = arc_length(d);
+    let mut bz = handles(d, &u, t1, t2, reach)?;
+    for it in 0..10 {
+        let (pass, worst) = ok(&bz, &u);
+        if pass {
+            return Some(bz);
         }
+        // Far misses that a couple of reparameterizations did not rescue never converge.
+        if it >= 2 && worst > max2 * 16.0 {
+            return None;
+        }
+        reparameterize(d, &mut u, &bz);
+        bz = handles(d, &u, t1, t2, reach)?;
     }
-    if depth > 32 || n < 4 {
-        push_cubic(bz, err2.sqrt(), out);
-        return;
+    ok(&bz, &u).0.then_some(bz)
+}
+
+/// A cubic may stray up to `MAX_RATIO * tol` from any faired point while its RMS error stays
+/// within `RMS_RATIO * tol`: it averages residual stair ripple instead of chasing it.
+const MAX_RATIO: f32 = 2.5;
+const RMS_RATIO: f32 = 1.0 / 3.0;
+
+/// Whether a parameterized cubic meets the max and RMS tolerances, and its worst squared error.
+fn within(d: &[P], bz: &[P; 4], u: &[f32], tol: f32) -> (bool, f32) {
+    let (worst, mean) = errors(d, bz, u);
+    (
+        worst <= (MAX_RATIO * tol).powi(2) && mean <= (RMS_RATIO * tol).powi(2),
+        worst,
+    )
+}
+
+/// Worst and mean squared distance between the points and their parameterized curve points.
+fn errors(d: &[P], bz: &[P; 4], u: &[f32]) -> (f32, f32) {
+    let mut worst = 0f32;
+    let mut sum = 0f32;
+    for (p, &t) in d.iter().zip(u) {
+        let q = bezier(bz, t);
+        let e = (q[0] - p[0]).powi(2) + (q[1] - p[1]).powi(2);
+        worst = worst.max(e);
+        sum += e;
     }
-    let reach = TANGENT_REACH.min(split).min(n - 1 - split);
-    let tc = normalize(sub(d[split - reach], d[split + reach]));
-    fit_cubic(&d[..=split], t1, tc, err2, depth + 1, out);
-    fit_cubic(&d[split..], [-tc[0], -tc[1]], t2, err2, depth + 1, out);
+    (worst, sum / d.len() as f32)
 }
 
 /// Emits a cubic, collapsing it to a line when both handles hug the chord.
@@ -527,6 +730,91 @@ fn push_cubic(bz: [P; 4], tol: f32, out: &mut Vec<Seg>) {
     } else {
         out.push(Seg::Cubic(bz[1], bz[2], bz[3]));
     }
+}
+
+fn arc_length(d: &[P]) -> f32 {
+    d.windows(2).map(|w| dist(w[0], w[1])).sum()
+}
+
+/// Least-squares inner control points for fixed ends and parameters. Each handle is free, or
+/// runs along its given unit tangent (`t1` out of the start, `t2` back from the end). Rejects
+/// degenerate systems, reversed handles, and handles longer than the arc, which would loop.
+fn handles(d: &[P], u: &[f32], t1: Option<P>, t2: Option<P>, reach: f32) -> Option<[P; 4]> {
+    let n = d.len();
+    let (a, b) = (d[0], d[n - 1]);
+    let k = 4 - usize::from(t1.is_some()) - usize::from(t2.is_some());
+    let mut m = [[0f32; 5]; 4];
+    for (p, &t) in d.iter().zip(u) {
+        let mt = 1.0 - t;
+        let (b0, b1, b2, b3) = (mt * mt * mt, 3.0 * mt * mt * t, 3.0 * mt * t * t, t * t * t);
+        let mut base = add(scale(a, b0), scale(b, b3));
+        let mut cols = [[0f32; 2]; 4];
+        let mut c = 0;
+        match t1 {
+            Some(dir) => {
+                base = add(base, scale(a, b1));
+                cols[c] = scale(dir, b1);
+                c += 1;
+            }
+            None => {
+                cols[c] = [b1, 0.0];
+                cols[c + 1] = [0.0, b1];
+                c += 2;
+            }
+        }
+        match t2 {
+            Some(dir) => {
+                base = add(base, scale(b, b2));
+                cols[c] = scale(dir, b2);
+            }
+            None => {
+                cols[c] = [b2, 0.0];
+                cols[c + 1] = [0.0, b2];
+            }
+        }
+        let r = sub(*p, base);
+        for i in 0..k {
+            for j in 0..k {
+                m[i][j] += dot2(cols[i], cols[j]);
+            }
+            m[i][4] += dot2(cols[i], r);
+        }
+    }
+    let x = solve(m, k)?;
+    let (p1, c) = match t1 {
+        Some(dir) => ((x[0] > 0.0).then(|| add(a, scale(dir, x[0])))?, 1),
+        None => ([x[0], x[1]], 2),
+    };
+    let p2 = match t2 {
+        Some(dir) => (x[c] > 0.0).then(|| add(b, scale(dir, x[c])))?,
+        None => [x[c], x[c + 1]],
+    };
+    (dist(a, p1) <= reach && dist(b, p2) <= reach).then_some([a, p1, p2, b])
+}
+
+/// Solves the leading `k` x `k` system of an augmented matrix by Gaussian elimination with
+/// partial pivoting. `None` when it is (nearly) singular.
+fn solve(mut m: [[f32; 5]; 4], k: usize) -> Option<[f32; 4]> {
+    for c in 0..k {
+        let piv = (c..k).max_by(|&i, &j| m[i][c].abs().total_cmp(&m[j][c].abs()))?;
+        if m[piv][c].abs() < 1e-9 {
+            return None;
+        }
+        m.swap(c, piv);
+        for r in c + 1..k {
+            let f = m[r][c] / m[c][c];
+            let pivot_row = m[c];
+            for (v, pv) in m[r][c..].iter_mut().zip(&pivot_row[c..]) {
+                *v -= f * pv;
+            }
+        }
+    }
+    let mut x = [0f32; 4];
+    for r in (0..k).rev() {
+        let tail: f32 = (r + 1..k).map(|j| m[r][j] * x[j]).sum();
+        x[r] = (m[r][4] - tail) / m[r][r];
+    }
+    Some(x)
 }
 
 fn chord_params(d: &[P]) -> Vec<f32> {
@@ -571,21 +859,6 @@ fn least_squares(d: &[P], u: &[f32], t1: P, t2: P) -> [P; 4] {
     [a, add(a, scale(t1, al)), add(b, scale(t2, ar)), b]
 }
 
-fn max_error(d: &[P], bz: &[P; 4], u: &[f32]) -> (f32, usize) {
-    let n = d.len();
-    let mut worst = (0f32, n / 2);
-    for i in 1..n - 1 {
-        let e = {
-            let p = bezier(bz, u[i]);
-            (p[0] - d[i][0]).powi(2) + (p[1] - d[i][1]).powi(2)
-        };
-        if e >= worst.0 {
-            worst = (e, i);
-        }
-    }
-    (worst.0, worst.1.clamp(1, n - 2))
-}
-
 fn reparameterize(d: &[P], u: &mut [f32], bz: &[P; 4]) {
     for (p, t) in d.iter().zip(u.iter_mut()) {
         let q = sub(bezier(bz, *t), *p);
@@ -618,16 +891,15 @@ fn merge_collinear(start: P, segs: &mut Vec<Seg>) {
     *segs = out;
 }
 
-/// Offsets a shaped chain sideways (toward its right region when `right` is set) by `amount`,
-/// tapering to zero at either end when requested, then refits it.
-pub fn offset(
+/// Offsets a shaped chain's faired points sideways (toward its right region when `right` is
+/// set) by `amount`, tapering to zero within a pixel of either end when requested.
+pub fn offset_points(
     shape: &Shape,
     right: bool,
     amount: f32,
     taper_start: bool,
     taper_end: bool,
-    tol: f32,
-) -> Curve {
+) -> Vec<P> {
     let pts = &shape.points;
     let n = pts.len();
     let periodic = shape.periodic();
@@ -641,31 +913,22 @@ pub fn offset(
         let t = s.clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
     };
-    let moved: Vec<P> = (0..n)
+    let normal = |a: P, b: P| {
+        let t = normalize(sub(b, a));
+        [-t[1], t[0]]
+    };
+    (0..n)
         .map(|i| {
-            let prev = if i > 0 {
-                Some(pts[i - 1])
-            } else if periodic {
-                Some(pts[n - 1])
-            } else {
-                None
-            };
-            let next = if i + 1 < n {
-                Some(pts[i + 1])
-            } else if periodic {
-                Some(pts[0])
-            } else {
-                None
-            };
-            let normal = |a: P, b: P| {
-                let t = normalize(sub(b, a));
-                [-t[1], t[0]]
-            };
-            let (n_in, n_out) = (
+            let prev = (i > 0)
+                .then(|| pts[i - 1])
+                .or_else(|| periodic.then(|| pts[n - 1]));
+            let next = (i + 1 < n)
+                .then(|| pts[i + 1])
+                .or_else(|| periodic.then(|| pts[0]));
+            let nrm = match (
                 prev.map(|p| normal(p, pts[i])),
                 next.map(|q| normal(pts[i], q)),
-            );
-            let nrm = match (n_in, n_out) {
+            ) {
                 (Some(a), Some(b)) => {
                     let m = normalize(add(a, b));
                     scale(m, 1.0 / dot2(m, a).max(0.5))
@@ -684,8 +947,12 @@ pub fn offset(
             }
             add(pts[i], scale(nrm, f))
         })
-        .collect();
-    fit(&moved, &shape.fixed, tol)
+        .collect()
+}
+
+/// Whether the polyline turns sharply at `i`, measured with arms of `CORNER_ARMS[0]`.
+pub fn sharp_at(pts: &[P], i: usize, corner_cos: f32) -> bool {
+    turn_cos(pts, i, CORNER_ARMS[0], false) < corner_cos
 }
 
 #[cfg(test)]
@@ -732,8 +999,8 @@ mod tests {
 
     fn shaping() -> Shaping {
         Shaping {
-            smooth: 0.4,
-            fit_tol: 0.4,
+            sigma: 1.4,
+            fit_tol: 0.5,
             corner_cos: 0.55,
         }
     }
@@ -832,7 +1099,7 @@ mod tests {
             .filter(|s| matches!(s, Seg::Cubic(..)))
             .count();
         assert!(
-            cubic >= 4 && sh.curve.segs.len() <= 32,
+            cubic >= 3 && sh.curve.segs.len() <= 32,
             "{:?}",
             sh.curve.segs.len()
         );
@@ -860,19 +1127,52 @@ mod tests {
     }
 
     #[test]
-    fn offset_moves_toward_requested_side_and_tapers() {
-        let pts: Vec<P> = (0..=20).map(|i| [i as f32, 0.0]).collect();
-        let sh = shape_polyline(pts, false, shaping());
-        // Walking east, the right side is +y in image space.
-        let c = offset(&sh, true, 0.4, true, true, 0.2);
-        assert_eq!(c.start, [0.0, 0.0]);
-        assert_eq!(c.end(), [20.0, 0.0]);
-        let mid = sample(&c, 8)
-            .into_iter()
-            .map(|p| p[1])
-            .fold(f32::MIN, f32::max);
-        assert!((mid - 0.4).abs() <= 0.2, "{mid}");
-        let c = offset(&sh, false, 0.4, false, false, 0.2);
-        assert!((c.start[1] + 0.4).abs() < 1e-5);
+    fn smooth_arc_fits_few_cubics_and_straight_run_one_line() {
+        // A quarter circle of radius 40 traced as a pixel staircase.
+        let mut arc = Vec::new();
+        for k in 0..=80 {
+            let a = k as f32 / 80.0 * std::f32::consts::FRAC_PI_2;
+            let p = [(40.0 * a.cos()).round(), (40.0 * a.sin()).round()];
+            if arc.last() != Some(&p) {
+                arc.push(p);
+            }
+        }
+        let sh = shape_polyline(arc, false, shaping());
+        assert!(sh.curve.segs.len() <= 2, "{:?}", sh.curve.segs);
+        for p in sample(&sh.curve, 16) {
+            let r = (p[0] * p[0] + p[1] * p[1]).sqrt();
+            assert!((r - 40.0).abs() < 0.8, "r = {r}");
+        }
+        let line: Vec<P> = (0..=30).map(|i| [i as f32, 0.5 * i as f32]).collect();
+        let sh = shape_polyline(line, false, shaping());
+        assert!(
+            matches!(sh.curve.segs[..], [Seg::Line(_)]),
+            "{:?}",
+            sh.curve.segs
+        );
+    }
+
+    #[test]
+    fn offset_points_moves_sideways_and_tapers() {
+        // Walking east then turning south: right side is +y, then -x (image space).
+        let mut pts: Vec<P> = (0..=20).map(|i| [i as f32, 0.0]).collect();
+        for k in 1..=20 {
+            let a = (k as f32 / 20.0) * std::f32::consts::FRAC_PI_2;
+            pts.push([20.0 + 20.0 * a.sin(), 20.0 - 20.0 * a.cos()]);
+        }
+        let shape = shape_polyline(pts.clone(), false, shaping());
+        let off = offset_points(&shape, true, 0.5, false, false);
+        assert_eq!(off.len(), shape.points.len());
+        assert!((off[0][1] - 0.5).abs() < 1e-3);
+        let mid = off[10];
+        assert!((mid[1] - 0.5).abs() < 1e-3);
+        let last = *off.last().unwrap();
+        assert!((last[0] - (shape.points.last().unwrap()[0] - 0.5)).abs() < 0.08);
+
+        let tapered = offset_points(&shape, true, 0.5, true, true);
+        assert_eq!(tapered[0], shape.points[0]);
+        assert_eq!(tapered.last(), shape.points.last());
+        // Interior far from both ends still gets the full 0.5 px offset.
+        assert!((tapered[10][1] - 0.5).abs() < 1e-3);
     }
 }

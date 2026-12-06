@@ -47,6 +47,18 @@ pub struct Stats {
     pub edge_density: f32,
     /// Median absolute Laplacian of luma (8-bit units), a robust noise estimate.
     pub noise: f32,
+    /// Top-16 coverage with colors binned to 4 bits per channel, robust to compression noise.
+    pub coarse_top16: f32,
+    /// Mean luma step across 8x8 block seams over the mean step inside blocks; ~1 for clean
+    /// images, well above 1 for JPEG-compressed ones.
+    pub blockiness: f32,
+}
+
+impl Stats {
+    /// Few flat colors buried under compression noise (e.g. a JPEG of an icon).
+    pub fn noisy_flat(&self) -> bool {
+        self.blockiness > 1.25 && self.coarse_top16 >= 0.85 && self.top16 < 0.9
+    }
 }
 
 pub fn analyze(r: &Raster) -> Stats {
@@ -59,6 +71,7 @@ pub fn analyze(r: &Raster) -> Stats {
     };
 
     let mut counts: HashMap<[u8; 3], u32> = HashMap::new();
+    let mut coarse: HashMap<[u8; 3], u32> = HashMap::new();
     let (mut sampled, mut transparent, mut edges) = (0u32, 0u32, 0u32);
     let mut laplacians = Vec::new();
     for y in (0..h).step_by(step) {
@@ -71,6 +84,7 @@ pub fn analyze(r: &Raster) -> Stats {
             }
             let c = r.rgb[i];
             *counts.entry(c).or_default() += 1;
+            *coarse.entry(c.map(|v| v >> 4)).or_default() += 1;
             if x > 0 && y > 0 && x + 1 < w && y + 1 < h {
                 let gx = luma(x + 1, y) - luma(x - 1, y);
                 let gy = luma(x, y + 1) - luma(x, y - 1);
@@ -87,8 +101,12 @@ pub fn analyze(r: &Raster) -> Stats {
         }
     }
     let opaque = (sampled - transparent).max(1) as f32;
-    let mut sorted: Vec<u32> = counts.into_values().collect();
-    sorted.sort_unstable_by(|a, b| b.cmp(a));
+    let ranked = |m: HashMap<[u8; 3], u32>| {
+        let mut v: Vec<u32> = m.into_values().collect();
+        v.sort_unstable_by(|a, b| b.cmp(a));
+        v
+    };
+    let (sorted, coarse) = (ranked(counts), ranked(coarse));
     let top = |k: usize| sorted.iter().take(k).sum::<u32>() as f32 / opaque;
     let noise = if laplacians.is_empty() {
         0.0
@@ -104,10 +122,49 @@ pub fn analyze(r: &Raster) -> Stats {
         top64: top(64),
         edge_density: edges as f32 / opaque,
         noise,
+        coarse_top16: coarse.iter().take(16).sum::<u32>() as f32 / opaque,
+        blockiness: blockiness(r),
     }
 }
 
+/// Ratio of mean horizontal luma steps that cross an 8-pixel block seam to those that do not.
+fn blockiness(r: &Raster) -> f32 {
+    let (w, h) = (r.width, r.height);
+    if w < 32 || h < 32 {
+        return 1.0;
+    }
+    let step = (h / 256).max(1);
+    let (mut seam, mut inner) = ([0f64; 2], [0f64; 2]);
+    for y in (0..h).step_by(step) {
+        for x in 0..w - 1 {
+            let (i, j) = (y * w + x, y * w + x + 1);
+            if !r.opaque[i] || !r.opaque[j] {
+                continue;
+            }
+            let d = (crate::color::luma(r.rgb[i]) - crate::color::luma(r.rgb[j])).abs() as f64;
+            // Steps that are real edges would swamp the compression signal.
+            if d > 0.12 {
+                continue;
+            }
+            let acc = if x % 8 == 7 { &mut seam } else { &mut inner };
+            acc[0] += d;
+            acc[1] += 1.0;
+        }
+    }
+    if seam[1] < 1.0 || inner[1] < 1.0 || inner[0] < 1e-9 {
+        return 1.0;
+    }
+    ((seam[0] / seam[1]) / (inner[0] / inner[1])) as f32
+}
+
 pub fn choose_preset(s: &Stats) -> Preset {
+    if s.noisy_flat() {
+        return if s.edge_density < 0.12 {
+            Preset::Icon
+        } else {
+            Preset::Cel
+        };
+    }
     if s.top2 >= 0.88 && s.top16 >= 0.95 {
         Preset::Lineart
     } else if s.top16 >= 0.9 {
@@ -218,7 +275,12 @@ pub fn bilateral(r: &mut Raster, sigma_s: f32, sigma_r: f32) {
     let spatial: Vec<f32> = (-radius..=radius)
         .map(|d| (-(d * d) as f32 / (2.0 * sigma_s * sigma_s)).exp())
         .collect();
+    // Range weights by integer squared RGB distance, cut off where they fall below 1e-4.
     let inv_r = 1.0 / (2.0 * sigma_r * sigma_r);
+    let cutoff = ((1e4f32.ln() / inv_r) as usize).min(3 * 255 * 255);
+    let range: Vec<f32> = (0..=cutoff)
+        .map(|d2| (-(d2 as f32) * inv_r).exp())
+        .collect();
     let (w, h) = (r.width, r.height);
     let pass = |src: &[[u8; 3]], opaque: &[bool], horizontal: bool| -> Vec<[u8; 3]> {
         let mut out = src.to_vec();
@@ -245,8 +307,13 @@ pub fn bilateral(r: &mut Raster, sigma_s: f32, sigma_r: f32) {
                         continue;
                     }
                     let c = src[j];
-                    let dist2: f32 = (0..3).map(|k| (c[k] as f32 - c0[k] as f32).powi(2)).sum();
-                    let wt = spatial[(d + radius) as usize] * (-dist2 * inv_r).exp();
+                    let dist2: usize = (0..3)
+                        .map(|k| (c[k] as i32 - c0[k] as i32).pow(2) as usize)
+                        .sum();
+                    let Some(&rw) = range.get(dist2) else {
+                        continue;
+                    };
+                    let wt = spatial[(d + radius) as usize] * rw;
                     for k in 0..3 {
                         acc[k] += wt * c[k] as f32;
                     }
@@ -278,6 +345,38 @@ mod tests {
             rgb,
             opaque: vec![true; w * h],
         }
+    }
+
+    #[test]
+    fn compressed_flat_art_reads_as_icon() {
+        // A disc on white with per-8x8-block offsets and faint in-block noise, as JPEG leaves it.
+        let mut seed = 7u32;
+        let jpeg = raster(128, 128, |x, y| {
+            let (dx, dy) = (x as i32 - 64, y as i32 - 64);
+            let base: [i32; 3] = if dx * dx + dy * dy < 40 * 40 {
+                [40, 152, 136]
+            } else {
+                [252, 252, 252]
+            };
+            let block = ((x / 8 * 3 + y / 8 * 5) % 7) as i32 - 3;
+            base.map(|c| {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                let grain = (seed >> 16) as i32 % 3 - 1;
+                (c + block + grain).clamp(0, 255) as u8
+            })
+        });
+        let s = analyze(&jpeg);
+        assert!(s.noisy_flat(), "{s:?}");
+        assert_eq!(choose_preset(&s), Preset::Icon);
+        let clean = raster(128, 128, |x, y| {
+            let (dx, dy) = (x as i32 - 64, y as i32 - 64);
+            if dx * dx + dy * dy < 40 * 40 {
+                [40, 152, 136]
+            } else {
+                [252, 252, 252]
+            }
+        });
+        assert!(!analyze(&clean).noisy_flat());
     }
 
     #[test]

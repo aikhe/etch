@@ -103,6 +103,13 @@ fn trim_crops_to_visible_shapes() {
     );
 }
 
+/// The backdrop is the one `<rect>` painted before any color group.
+fn has_backdrop(svg: &str) -> bool {
+    svg.split("<g")
+        .next()
+        .is_some_and(|head| head.contains("<rect"))
+}
+
 #[test]
 fn background_modes() {
     let opts = |background| Options {
@@ -111,9 +118,9 @@ fn background_modes() {
         ..Options::default()
     };
     let removed = trace(&badge(), &opts(Background::Remove)).svg;
-    assert!(!removed.contains("<rect") && !removed.contains("color-ffffff"));
+    assert!(!has_backdrop(&removed) && !removed.contains("color-ffffff"));
     let kept = trace(&badge(), &opts(Background::Keep)).svg;
-    assert!(!kept.contains("<rect") && kept.contains("color-ffffff"));
+    assert!(!has_backdrop(&kept) && kept.contains("color-ffffff"));
 }
 
 #[test]
@@ -127,11 +134,15 @@ fn transparent_canvas_needs_no_backdrop() {
     });
     let out = trace(&png_round_trip(&img), &Options::default());
     assert_well_formed(&out.svg);
-    assert!(!out.svg.contains("<rect"));
+    assert!(!has_backdrop(&out.svg));
     assert_eq!(out.stats.paths, 1);
-    // A square stays four straight lines with exact corners.
-    assert_eq!((out.stats.cubics, out.stats.lines), (0, 4));
-    assert!(out.svg.contains("M16 16") || out.svg.contains("M48 16") || out.svg.contains("M16 48"));
+    // A lone square snaps to an exact rectangle.
+    assert!(
+        out.svg
+            .contains(r#"<rect x="16" y="16" width="32" height="32"/>"#),
+        "{}",
+        out.svg
+    );
 }
 
 #[test]

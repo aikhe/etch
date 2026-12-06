@@ -58,7 +58,212 @@ pub fn segment(r: &Raster, db: &Deblended, palette: &[[u8; 3]], p: &Params) -> S
     if p.fixed_palette.is_none() || palette.len() > 1 {
         relax(&mut labels, &best, &lc, &pal, w, h, p);
     }
+    let raw = to_luma_chroma(&r.rgb);
+    for _ in 0..4 {
+        if !refine(&mut labels, &raw, &pal, w, h, p) {
+            break;
+        }
+    }
     absorb(labels, &pal, w, h, p)
+}
+
+/// What `refine` does with one region.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fate {
+    Keep,
+    /// Merge into the neighbor region with this id.
+    Into(u32),
+    /// Anti-alias bridge between two regions: each pixel joins whichever side it is nearer.
+    Split(u32, u32),
+}
+
+/// Boundary crack count per region, including cracks against transparency and the image edge.
+fn perimeters(region: &[u32], count: usize, w: usize, h: usize) -> Vec<u32> {
+    let mut per = vec![0u32; count];
+    for y in 0..h {
+        for x in 0..w {
+            let id = region[y * w + x];
+            if id == NONE {
+                continue;
+            }
+            let diff = |xx: isize, yy: isize| {
+                xx < 0
+                    || yy < 0
+                    || xx >= w as isize
+                    || yy >= h as isize
+                    || region[yy as usize * w + xx as usize] != id
+            };
+            let (xi, yi) = (x as isize, y as isize);
+            per[id as usize] += [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                .into_iter()
+                .filter(|&(dx, dy)| diff(xi + dx, yi + dy))
+                .count() as u32;
+        }
+    }
+    per
+}
+
+/// One cleanup pass over the region graph, before speck absorption:
+/// - anti-alias bridges (thin or tiny regions whose color sits on the segment between two
+///   bigger neighbors they separate) dissolve pixel by pixel into those neighbors, which
+///   removes edge crusts and the false junctions they pin;
+/// - near-duplicate neighbors (`dup_contrast`) and low-energy specks and holes
+///   (`area * contrast^2 < absorb_energy`) merge into their best neighbor, so grain inside a
+///   flat fill disappears while small high-contrast details survive.
+///
+/// Returns whether any label changed.
+fn refine(
+    labels: &mut [u16],
+    raw: &[LumaChroma],
+    pal: &[LumaChroma],
+    w: usize,
+    h: usize,
+    p: &Params,
+) -> bool {
+    let (region, regions) = components(labels, w, h);
+    if regions.len() < 2 {
+        return false;
+    }
+    let adj = adjacency(&region, regions.len(), w, h);
+    let per = perimeters(&region, regions.len(), w, h);
+    let color = |r: u32| pal[regions[r as usize].label as usize];
+    // Strict total order so every merge points at a bigger region and chains cannot cycle.
+    let bigger = |a: u32, b: u32| {
+        let (ra, rb) = (&regions[a as usize], &regions[b as usize]);
+        (ra.area, std::cmp::Reverse(a)) > (rb.area, std::cmp::Reverse(b))
+    };
+    let fates: Vec<Fate> = (0..regions.len() as u32)
+        .map(|r| {
+            let reg = &regions[r as usize];
+            let own = color(r);
+            let larger: Vec<(u32, u32)> = adj[r as usize]
+                .iter()
+                .copied()
+                .filter(|&(n, _)| bigger(n, r))
+                .collect();
+            if larger.is_empty() {
+                return Fate::Keep;
+            }
+            let thickness = 2.0 * reg.area as f32 / per[r as usize].max(1) as f32;
+            if reg.area <= p.bridge_area || thickness < 2.2 {
+                let mut best: Option<(u32, u32, u32)> = None;
+                for (i, &(a, sa)) in larger.iter().enumerate() {
+                    for &(b, sb) in &larger[i + 1..] {
+                        let (ca, cb) = (color(a), color(b));
+                        if ca == cb || (sa + sb) * 4 < per[r as usize] * 3 {
+                            continue;
+                        }
+                        let ab = ca.dist(cb);
+                        if ab < 0.1 {
+                            continue;
+                        }
+                        let (t, off) = project(own, ca, cb);
+                        if (0.06..=0.94).contains(&t)
+                            && off <= (0.15 * ab).max(0.03)
+                            && best.is_none_or(|bst| sa + sb > bst.2)
+                        {
+                            best = Some((a, b, sa + sb));
+                        }
+                    }
+                }
+                if let Some((a, b, _)) = best {
+                    return Fate::Split(a, b);
+                }
+            }
+            // Near-duplicate paint joins the neighbor it duplicates.
+            let (nearest, nearest_d) = larger.iter().map(|&(n, _)| (n, own.dist(color(n)))).fold(
+                (larger[0].0, f32::INFINITY),
+                |a, b| if b.1 < a.1 { b } else { a },
+            );
+            if nearest_d < p.dup_contrast {
+                return Fate::Into(nearest);
+            }
+            // Low-energy specks join the neighbor they border most for their color difference;
+            // color dominates, so a faded ink tip rejoins its ink rather than the paper around it.
+            let score =
+                |&(n, shared): &(u32, u32)| shared as f32 / (own.dist(color(n)) + 0.01).powi(2);
+            let target = larger
+                .iter()
+                .max_by(|a, b| score(a).total_cmp(&score(b)))
+                .map_or(nearest, |&(n, _)| n);
+            let contrast = own.dist(color(target));
+            if reg.area as f32 * contrast * contrast < p.absorb_energy {
+                Fate::Into(target)
+            } else {
+                Fate::Keep
+            }
+        })
+        .collect();
+    if fates.iter().all(|f| *f == Fate::Keep) {
+        return false;
+    }
+    // Final label each region resolves to, following merge chains toward bigger regions.
+    let mut resolved: Vec<Option<u16>> = vec![None; regions.len()];
+    fn resolve(r: u32, fates: &[Fate], regions: &[Region], memo: &mut [Option<u16>]) -> u16 {
+        if let Some(l) = memo[r as usize] {
+            return l;
+        }
+        let l = match fates[r as usize] {
+            Fate::Into(t) => resolve(t, fates, regions, memo),
+            _ => regions[r as usize].label,
+        };
+        memo[r as usize] = Some(l);
+        l
+    }
+    for r in 0..regions.len() as u32 {
+        resolve(r, &fates, &regions, &mut resolved);
+    }
+    let label_of = |r: u32| resolved[r as usize].unwrap_or(regions[r as usize].label);
+    par::chunks_mut(labels, w, |y, row| {
+        for (x, l) in row.iter_mut().enumerate() {
+            let i = y * w + x;
+            let id = region[i];
+            if id == NONE {
+                continue;
+            }
+            *l = match fates[id as usize] {
+                Fate::Split(a, b) => {
+                    let (t, _) = project(raw[i], color(a), color(b));
+                    label_of(if t < 0.5 { a } else { b })
+                }
+                _ => label_of(id),
+            };
+        }
+    });
+    true
+}
+
+/// Position `t` of `c` along the segment `a..b` (unclamped) and its distance off that segment.
+fn project(c: LumaChroma, a: LumaChroma, b: LumaChroma) -> (f32, f32) {
+    let ab = [b.y - a.y, b.a - a.a, b.b - a.b];
+    let ac = [c.y - a.y, c.a - a.a, c.b - a.b];
+    let l2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+    if l2 < 1e-12 {
+        return (0.0, c.dist(a));
+    }
+    let t = (ac[0] * ab[0] + ac[1] * ab[1] + ac[2] * ab[2]) / l2;
+    let tc = t.clamp(0.0, 1.0);
+    let q = LumaChroma {
+        y: a.y + tc * ab[0],
+        a: a.a + tc * ab[1],
+        b: a.b + tc * ab[2],
+    };
+    (t, c.dist(q))
+}
+
+/// Drops palette entries no region uses and renumbers labels to match.
+pub fn compact(seg: &mut Segmentation, palette: &[[u8; 3]]) -> Vec<[u8; 3]> {
+    let mut remap = vec![NO_LABEL; palette.len()];
+    let mut out = Vec::new();
+    for reg in &mut seg.regions {
+        let slot = &mut remap[reg.label as usize];
+        if *slot == NO_LABEL {
+            *slot = out.len() as u16;
+            out.push(palette[reg.label as usize]);
+        }
+        reg.label = *slot;
+    }
+    out
 }
 
 /// Contrast-sensitive Potts weights to the right (`h`) and down (`v`) neighbor.
@@ -346,6 +551,7 @@ fn absorb(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::color::to_luma_chroma;
     use crate::options::{Options, Preset};
     use crate::quantize::deblend;
 
@@ -394,6 +600,72 @@ mod tests {
             assert_eq!(label(40, y), 1);
         }
         assert_eq!(s.regions.len(), 4);
+    }
+
+    /// Runs one refine pass over hand-placed labels; `colors` holds the palette and each pixel's
+    /// raw color comes from `raw`.
+    fn refined(
+        labels: &[u16],
+        raw: impl Fn(usize) -> [u8; 3],
+        colors: &[[u8; 3]],
+        w: usize,
+    ) -> Vec<u16> {
+        let h = labels.len() / w;
+        let p = Params::resolve(Preset::Cel, &Options::default());
+        let rgb: Vec<[u8; 3]> = (0..labels.len()).map(raw).collect();
+        let mut out = labels.to_vec();
+        refine(
+            &mut out,
+            &to_luma_chroma(&rgb),
+            &to_luma_chroma(colors),
+            w,
+            h,
+            &p,
+        );
+        out
+    }
+
+    #[test]
+    fn fringe_crumbs_split_between_their_neighbors() {
+        // Red | blue with a one-pixel purple crumb along the seam: its upper half reads reddish,
+        // its lower half bluish, and each half joins the side it is closer to.
+        let (red, blue, purple) = ([220, 40, 40], [40, 60, 220], [130, 50, 130]);
+        let (w, h) = (20, 16);
+        let labels: Vec<u16> = (0..w * h)
+            .map(|i| match i % w {
+                0..10 => 0,
+                10 => 2,
+                _ => 1,
+            })
+            .collect();
+        let raw = |i: usize| match (i % w, i / w) {
+            (10, y) if y < h / 2 => [170, 45, 90],
+            (10, _) => [90, 55, 170],
+            (x, _) if x < 10 => red,
+            _ => blue,
+        };
+        let out = refined(&labels, raw, &[red, blue, purple], w);
+        for y in 0..h {
+            assert_eq!(out[y * w + 10], if y < h / 2 { 0 } else { 1 }, "row {y}");
+        }
+    }
+
+    #[test]
+    fn faint_stipple_is_absorbed_and_contrasty_marks_stay() {
+        // A 3x3 faint stipple dot and a 3x3 black dot on paper.
+        let (paper, stipple, black) = ([235, 230, 220], [205, 200, 190], [20, 20, 20]);
+        let w = 24;
+        let labels: Vec<u16> = (0..w * w)
+            .map(|i| match (i % w, i / w) {
+                (4..7, 4..7) => 1,
+                (15..18, 15..18) => 2,
+                _ => 0,
+            })
+            .collect();
+        let colors = [paper, stipple, black];
+        let out = refined(&labels, |i| colors[labels[i] as usize], &colors, w);
+        assert!(!out.contains(&1), "stipple absorbed into paper");
+        assert_eq!(out.iter().filter(|&&l| l == 2).count(), 9, "ink dot kept");
     }
 
     #[test]

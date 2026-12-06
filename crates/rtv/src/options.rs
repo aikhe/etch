@@ -74,7 +74,7 @@ pub struct Options {
     pub smooth: Option<f32>,
     pub background: Background,
     pub layout: Layout,
-    /// Solid fills only. M1 always emits solid fills; gradients arrive with M3.
+    /// Solid fills only: line art keeps filled ink instead of centerline strokes.
     pub flat: bool,
     pub trim: bool,
     pub max_paths: Option<usize>,
@@ -167,6 +167,12 @@ pub(crate) struct Params {
     /// Tiny regions at least `keep_area` px and this far (LumaChroma) from every neighbor survive.
     pub keep_contrast: f32,
     pub keep_area: u32,
+    /// Regions up to this area are tested as anti-alias bridges between two neighbors.
+    pub bridge_area: u32,
+    /// Neighbors closer than this (LumaChroma) are the same paint and merge.
+    pub dup_contrast: f32,
+    /// Regions with `area * contrast^2` below this merge into their best neighbor.
+    pub absorb_energy: f32,
     pub mrf_lambda: f32,
     pub mrf_sigma: f32,
     pub mrf_sweeps: u32,
@@ -174,8 +180,12 @@ pub(crate) struct Params {
     pub fit_tol: f32,
     pub corner_cos: f32,
     pub denoise: bool,
+    /// Flatten low-contrast grain with an edge-preserving filter.
+    pub texture: bool,
     pub pixel_budget: usize,
     pub max_regions: usize,
+    /// Widest ink (px) that line art traces as centerline strokes instead of fills.
+    pub max_stroke: f32,
     pub tuck: f32,
     pub seam: Seam,
 }
@@ -187,12 +197,24 @@ impl Params {
         // (colors, merge_de, min_area, lambda, smooth, fit_tol, corner_cos, denoise)
         let (colors, merge_de, min_area, lambda, smooth, fit_tol, corner_cos, denoise) =
             match preset {
-                Preset::Icon => (16, 0.025, 12.0, 0.010, 0.3, 0.45, 0.62, false),
-                Preset::Lineart => (6, 0.05, 8.0, 0.006, 0.4, 0.45, 0.5, false),
-                Preset::Cel | Preset::Auto => (24, 0.025, 10.0, 0.008, 0.4, 0.45, 0.55, false),
-                Preset::Shaded => (48, 0.018, 16.0, 0.010, 0.5, 0.6, 0.5, false),
-                Preset::Photo => (64, 0.015, 24.0, 0.014, 0.5, 0.75, 0.45, true),
+                Preset::Icon => (16, 0.025, 12.0, 0.010, 0.3, 0.9, 0.62, false),
+                Preset::Lineart => (6, 0.05, 8.0, 0.006, 0.4, 0.5, 0.5, false),
+                Preset::Cel | Preset::Auto => (24, 0.025, 10.0, 0.008, 0.4, 0.5, 0.55, false),
+                Preset::Shaded => (48, 0.018, 16.0, 0.010, 0.5, 0.65, 0.5, false),
+                Preset::Photo => (64, 0.015, 24.0, 0.014, 0.5, 0.8, 0.45, true),
             };
+        // Flat-paint presets merge near-duplicate neighbors; gradient presets keep their bands.
+        let (dup_contrast, energy_s) = match preset {
+            Preset::Icon | Preset::Lineart => (0.05, 1.0),
+            Preset::Cel | Preset::Auto => (0.045, 1.0),
+            Preset::Shaded | Preset::Photo => (0.0, 0.3),
+        };
+        let (bridge_area, absorb_energy) = match detail {
+            Detail::Low => (48, 1.6),
+            Detail::Normal => (32, 0.8),
+            Detail::High => (24, 0.5),
+            Detail::Ultra => (16, 0.35),
+        };
         // (color scale, merge scale, area scale, fit scale, keep_area, budget, regions)
         let (cs, ms, area_s, fit_s, keep_area, budget, regions): (
             f32,
@@ -206,7 +228,7 @@ impl Params {
             Detail::Low => (0.5, 1.4, 3.0, 1.8, 0, 600_000, 1_500),
             Detail::Normal => (1.0, 1.0, 1.0, 1.0, 0, 2_000_000, 6_000),
             Detail::High => (1.5, 0.85, 0.5, 0.8, 4, 4_000_000, 15_000),
-            Detail::Ultra => (2.0, 0.7, 0.3, 0.65, 2, 8_000_000, 40_000),
+            Detail::Ultra => (2.0, 0.7, 0.3, 0.56, 2, 8_000_000, 40_000),
         };
         let (max_colors, fixed_palette) = match &options.colors {
             Some(Colors::Max(n)) => (*n as usize, None),
@@ -220,6 +242,9 @@ impl Params {
             min_area: (min_area * area_s).round().max(1.0) as u32,
             keep_contrast: 0.22,
             keep_area,
+            bridge_area,
+            dup_contrast,
+            absorb_energy: absorb_energy * energy_s,
             mrf_lambda: lambda,
             mrf_sigma: 0.06,
             mrf_sweeps: 4,
@@ -227,8 +252,10 @@ impl Params {
             fit_tol: fit_tol * fit_s,
             corner_cos,
             denoise,
+            texture: !denoise,
             pixel_budget: budget,
             max_regions: options.max_paths.unwrap_or(regions).max(1),
+            max_stroke: 12.0,
             tuck: 0.8,
             seam: options.seam,
         }

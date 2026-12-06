@@ -11,17 +11,20 @@ Every boundary between two regions is found once on the pixel-corner lattice, sh
 | Stage | Module | What it does |
 | --- | --- | --- |
 | Color | `color.rs` | Oklab with an sRGB→linear LUT, plus `LumaChroma` (Rec.601 luma + Oklab a/b), which keeps sRGB anti-alias midpoints exact |
-| Preprocess | `preprocess.rs` | Image stats (top-k color coverage, edge density, Laplacian noise, transparency) for `auto`, area downsampling to a per-detail pixel budget, bilateral denoise for photos |
+| Preprocess | `preprocess.rs` | Image stats (top-k color coverage, edge density, Laplacian noise, transparency, 8×8 JPEG blockiness, coarse 4-bit color coverage) for `auto`, area downsampling to a per-detail pixel budget, edge-preserving bilateral passes (photo denoise, JPEG ringing on flat art, paper grain on cel/icon/line art) |
 | Palette | `quantize.rs` | De-blends anti-alias pixels to their nearer endpoint color, then Wu's 3D variance quantizer, weighted Lloyd in `LumaChroma`, a residual pass that gives small distinct features a slot, and Oklab merging |
-| Regions | `segment.rs` | Red-black (checkerboard) ICM on a contrast-sensitive Potts MRF, 4-connected union-find components, region adjacency, speck absorption under a region budget |
+| Regions | `segment.rs` | Red-black (checkerboard) ICM on a contrast-sensitive Potts MRF, 4-connected union-find components, then a refine pass: anti-alias crumbs and bridges between two colors split pixel by pixel to the nearer side, near-duplicate colors merge, faint stipple and micro-holes absorb by area × contrast²; speck absorption under a region budget; unused palette entries are dropped |
 | Mesh | `mesh.rs` | Crack graph on the `(W+1)×(H+1)` lattice; junctions (degree ≥ 3, image corners) split it into chains stored once as `left < right`; each region gets an outer loop and hole loops of `(chain, reversed)` refs |
-| Curves | `curves.rs` | Per chain: 0.5 iso-crossing subpixel placement along the normal, multi-scale corner pinning, Taubin λ/μ smoothing with a light tether, Schneider-style cubic fitting with line collapse |
-| SVG | `svg.rs` | Nesting tree, paint order, seam tuck, `<g id="color-rrggbb">` grouping, `--trim`, compact relative path data computed from rounded absolutes so shared edges serialize identically |
+| Curves | `curves.rs` | Per chain: coverage-sum subpixel placement (iso-crossing fallback), two-scale corner detection with non-maximum suppression, twicing Gaussian fairing, greedy G1 cubic fitting with data-tangent joints (max and RMS error bounds), near-straight cubics collapsed to lines |
+| Primitives | `primitives.rs` | Closed chains within 0.45 px of a circle, axis-aligned ellipse, or (rounded) rectangle, found from polygon moments, snap to it and emit `<circle>`, `<ellipse>`, `<rect rx>` |
+| Strokes | `strokes.rs` | Line art only: exact Felzenszwalb–Huttenlocher distance transform, Zhang–Suen thinning, junction-split centerlines recentered on their cross-sections, width from the cross-section plus anti-aliased rim coverage, emitted as round-capped `stroke` paths in place of the region's fill |
+| SVG | `svg.rs` | Nesting tree, paint order, seam tuck (consecutive hidden chains refit as one offset run of the drawn curve), primitives, ink strokes, `<g id="color-rrggbb">` grouping, `--trim`, compact relative path data computed from rounded absolutes so shared edges serialize identically |
 
 ### Layouts
 
 - `stacked` (default) paints back to front by nesting depth. A hole is dropped when its children cover it. Where a region abuts a sibling painted above it, its edge is offset up to 0.8 px under that sibling (capped by the sibling's thickness), so anti-aliasing cannot conflate into a hairline.
-- `cutouts` emits each region as an exact compound path (outer loop + holes, `evenodd`) built from the shared chains, with zero overlap. Renderers show faint conflation seams along shared edges, as with any abutting-shape SVG.
+  Fills next to an ink stroke reach under it to its centerline. Primitives are used for untucked single-loop shapes.
+- `cutouts` emits each region as an exact compound path (outer loop + holes, `evenodd`) built from the shared chains, with zero overlap. Renderers show faint conflation seams along shared edges, as with any abutting-shape SVG. Only isolated islands become primitives, so exact shared edges stay exact. Line art is not stroked in this layout.
 
 ## CLI
 
@@ -43,16 +46,12 @@ cargo build --release -p rtv-cli
 | `-s, --smooth` | Curve smoothing `0..=1` |
 | `--bg` | `fill` (backdrop rect, default), `remove` (transparent), `keep` (trace as shapes) |
 | `--layout` | `stacked` (default) or `cutouts` |
-| `--flat` | Solid fills only. M1 only emits solid fills; the flag is wired for gradients in M3 |
+| `--flat` | Solid fills only: no centerline strokes for line art |
 | `--trim` | Crop the viewBox to the exact bounds of the drawn shapes |
 | `--max-paths` | Region budget; small regions merge until it fits |
 | `-t, --timings` | Per-stage timings and stats on stderr |
 
-## Milestone 1 scope
+### Line art strokes
 
-M1 is the planar shared-edge core: the topology, palette, regions, per-chain curves, and both layouts. The benchmark harness, SVGs, and `summary.json` are in `results/m1-audit/`; run it with `node results/m1-audit/bench.mjs`.
+With `-p lineart`, stacked layout, and without `--flat`, each thin ink region is skeletonized. A region becomes strokes only when they redraw it: its ink is at most 12 px wide, its centerlines are at least 3× longer than wide (not a blob), at most 10% of their length lies in stubs between nearby junctions (dense crossings), and the redrawn strokes disagree with at most 15% of its pixels. Otherwise it stays a filled shape.
 
-Not in M1:
-
-- **M2:** anchor reduction and geometric primitive snapping (circles, ellipses, rounded rects), plus medial-axis centerline strokes for line art.
-- **M3:** linear and radial gradient fills, and shared-edge raster polish for `ultra`.

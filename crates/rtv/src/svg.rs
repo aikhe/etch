@@ -3,17 +3,21 @@
 use std::fmt::Write as _;
 
 use crate::color::hex;
-use crate::curves::{Curve, P, Seg, Shape, offset};
+use crate::curves::{Curve, P, Seg, Shape, fit, offset_points, sharp_at};
 use crate::mesh::{Mesh, Ref};
 use crate::options::{Background, Layout, Seam};
+use crate::primitives::Primitive;
 use crate::segment::{NONE, Segmentation};
+use crate::strokes::Ink;
 
-/// One `<path>`: closed fill subpaths, or open stroke subpaths when `stroke` is set.
+/// One `<path>`: closed fill subpaths, or open stroke subpaths when `stroke` is set. A filled
+/// item with `prim` is written as that element instead; `subpaths` still holds its outline.
 #[derive(Clone, Debug)]
 pub struct Item {
     pub subpaths: Vec<Curve>,
     pub evenodd: bool,
     pub stroke: Option<f32>,
+    pub prim: Option<Primitive>,
 }
 
 /// Contiguous paint-order run of a single color.
@@ -46,6 +50,8 @@ pub struct SceneInput<'a> {
     pub scale: f32,
     pub width: u32,
     pub height: u32,
+    /// Line-art centerline strokes replacing thin ink fills (stacked layout only).
+    pub ink: Option<&'a Ink>,
 }
 
 /// Background label: the label owning most opaque border pixels, unless the border is mostly
@@ -156,8 +162,20 @@ pub fn build_scene(inp: &SceneInput) -> Scene {
     let n = seg.regions.len();
     let bg = background_label(seg);
     let is_bg = |r: usize| bg == Some(seg.regions[r].label) && seg.regions[r].touches_border;
+    let stroked = |r: usize| inp.ink.is_some_and(|ink| ink.stroked[r]);
+    // Paper-colored holes enclosed only by stroked ink vanish into the backdrop.
+    let enclosed_paper = |r: usize| {
+        inp.background == Background::Fill
+            && bg == Some(seg.regions[r].label)
+            && mesh.boundaries[r].outer.iter().all(|&rf| {
+                let (q, _) = other_side(mesh, rf);
+                q != NONE && stroked(q as usize)
+            })
+    };
     let emitted: Vec<bool> = (0..n)
-        .map(|r| inp.background == Background::Keep || !is_bg(r))
+        .map(|r| {
+            (inp.background == Background::Keep || !is_bg(r)) && !stroked(r) && !enclosed_paper(r)
+        })
         .collect();
     let backdrop = match (inp.background, bg) {
         (Background::Fill, Some(l)) => Some(palette[l as usize]),
@@ -190,12 +208,23 @@ pub fn build_scene(inp: &SceneInput) -> Scene {
                 let b = &mesh.boundaries[r];
                 let mut subpaths = vec![loop_curve(inp, &b.outer, None)];
                 subpaths.extend(b.holes.iter().map(|h| loop_curve(inp, h, None)));
+                // Islands touch nothing drawn, so a primitive cannot open a gap to a neighbor.
+                let island = b.outer.iter().all(|&rf| {
+                    let (q, _) = other_side(mesh, rf);
+                    q == NONE || !emitted[q as usize]
+                });
+                let prim = if b.holes.is_empty() && island {
+                    primitive(inp, &b.outer)
+                } else {
+                    None
+                };
                 items.push((
                     seg.regions[r].label,
                     Item {
                         evenodd: subpaths.len() > 1,
                         subpaths,
                         stroke: None,
+                        prim,
                     },
                 ));
             }
@@ -225,13 +254,19 @@ pub fn build_scene(inp: &SceneInput) -> Scene {
             for &r in &order {
                 let b = &mesh.boundaries[r];
                 // Tuck depth per outer chain: zero unless the neighbor paints above this region,
-                // and never deeper than a fraction of that neighbor's thickness.
+                // and never deeper than a fraction of that neighbor's thickness. Ink strokes paint
+                // above everything, so fills reach under them to the centerline.
                 let under: Vec<Under> = b
                     .outer
                     .iter()
                     .map(|&rf| {
                         let (q, _) = other_side(mesh, rf);
-                        if q == NONE || !emitted[q as usize] {
+                        if q != NONE && stroked(q as usize) {
+                            Under {
+                                depth: 0.5 * thickness[q as usize],
+                                exposed: false,
+                            }
+                        } else if q == NONE || !emitted[q as usize] {
                             Under {
                                 depth: 0.0,
                                 exposed: true,
@@ -256,12 +291,18 @@ pub fn build_scene(inp: &SceneInput) -> Scene {
                     subpaths.extend(b.holes.iter().map(|h| loop_curve(inp, h, None)));
                 }
                 let label = seg.regions[r].label;
+                let prim = if subpaths.len() == 1 && !tucked.iter().any(|&t| t) {
+                    primitive(inp, &b.outer)
+                } else {
+                    None
+                };
                 items.push((
                     label,
                     Item {
                         evenodd: subpaths.len() > 1,
                         subpaths,
                         stroke: None,
+                        prim,
                     },
                 ));
                 if inp.seam == Seam::Stroke && tucked.iter().any(|&t| t) {
@@ -279,6 +320,7 @@ pub fn build_scene(inp: &SceneInput) -> Scene {
                             subpaths,
                             evenodd: false,
                             stroke: Some(depth * 2.0),
+                            prim: None,
                         },
                     ));
                 }
@@ -286,6 +328,9 @@ pub fn build_scene(inp: &SceneInput) -> Scene {
         }
     }
 
+    if let Some(ink) = inp.ink {
+        items.extend(ink_items(ink));
+    }
     let mut layers: Vec<Layer> = Vec::new();
     for (label, item) in items {
         let color = palette[label as usize];
@@ -303,6 +348,64 @@ pub fn build_scene(inp: &SceneInput) -> Scene {
         scale: inp.scale,
         background: backdrop,
         layers,
+    }
+}
+
+/// Stroke items painted on top of all fills: one path per color and quarter-pixel width,
+/// and a disc per lone dot.
+fn ink_items(ink: &Ink) -> Vec<(u16, Item)> {
+    let mut groups: Vec<((u16, i32), Item)> = Vec::new();
+    let mut dots = Vec::new();
+    for st in &ink.strokes {
+        let Some(curve) = &st.curve else {
+            let r = 0.5 * st.width;
+            dots.push((
+                st.label,
+                Item {
+                    subpaths: vec![
+                        Primitive::Ellipse {
+                            center: st.dot,
+                            radius: [r, r],
+                        }
+                        .curve(true),
+                    ],
+                    evenodd: false,
+                    stroke: None,
+                    prim: Some(Primitive::Ellipse {
+                        center: st.dot,
+                        radius: [r, r],
+                    }),
+                },
+            ));
+            continue;
+        };
+        let key = (st.label, (st.width * 4.0).round() as i32);
+        match groups.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, item)) => item.subpaths.push(curve.clone()),
+            None => groups.push((
+                key,
+                Item {
+                    subpaths: vec![curve.clone()],
+                    evenodd: false,
+                    stroke: Some(key.1 as f32 / 4.0),
+                    prim: None,
+                },
+            )),
+        }
+    }
+    groups.sort_by_key(|(k, _)| *k);
+    groups
+        .into_iter()
+        .map(|((label, _), item)| (label, item))
+        .chain(dots)
+        .collect()
+}
+
+/// The primitive a loop snapped to, when the loop is one closed snapped chain.
+fn primitive(inp: &SceneInput, lp: &[Ref]) -> Option<Primitive> {
+    match lp {
+        [rf] => inp.shapes[rf.chain as usize].prim,
+        _ => None,
     }
 }
 
@@ -347,27 +450,23 @@ fn loop_curve(inp: &SceneInput, lp: &[Ref], tuck: Option<&[Under]>) -> Curve {
         segs: Vec::new(),
     };
     let k = lp.len();
-    for (i, &rf) in lp.iter().enumerate() {
-        let curve = match tuck {
-            Some(t) if t[i].depth > 0.0 => {
-                let (prev, next) = (t[(i + k - 1) % k].exposed, t[(i + 1) % k].exposed);
-                let (taper_start, taper_end) = if rf.reversed {
-                    (next, prev)
-                } else {
-                    (prev, next)
-                };
-                let shape = &inp.shapes[rf.chain as usize];
-                let c = offset(
-                    shape,
-                    !rf.reversed,
-                    t[i].depth,
-                    taper_start,
-                    taper_end,
-                    inp.fit_tol,
-                );
-                if rf.reversed { c.reversed() } else { c }
+    let depth = |i: usize| tuck.map_or(0.0, |t| t[i % k].depth);
+    let exposed = |i: usize| tuck.is_some_and(|t| t[i % k].exposed);
+    let mut i = 0;
+    while i < k {
+        let mut j = i + 1;
+        if depth(i) > 0.0 {
+            while j < k && depth(j) > 0.0 && !inp.mesh.chains[lp[j].chain as usize].closed {
+                j += 1;
             }
-            _ => ref_curve(inp, rf),
+            if inp.mesh.chains[lp[i].chain as usize].closed {
+                j = i + 1;
+            }
+        }
+        let curve = if depth(i) > 0.0 {
+            hidden_run(inp, &lp[i..j], depth, i, exposed(i + k - 1), exposed(j))
+        } else {
+            ref_curve(inp, lp[i])
         };
         if i == 0 {
             out.start = curve.start;
@@ -375,9 +474,70 @@ fn loop_curve(inp: &SceneInput, lp: &[Ref], tuck: Option<&[Under]>) -> Curve {
             out.segs.push(Seg::Line(curve.start));
         }
         out.segs.extend(curve.segs);
+        i = j;
     }
     out
 }
+
+/// Offsets a run of consecutive tucked chains (loop positions `first..first + run.len()`) under
+/// the shapes painted above them, and fits the run as one curve pinned at the chains' own corners
+/// and at sharp junctions between them; the other junction anchors are hidden, so they go.
+fn hidden_run(
+    inp: &SceneInput,
+    run: &[Ref],
+    depth: impl Fn(usize) -> f32,
+    first: usize,
+    prev_exposed: bool,
+    next_exposed: bool,
+) -> Curve {
+    let mut pts: Vec<P> = Vec::new();
+    let mut fixed: Vec<usize> = Vec::new();
+    let mut joints = Vec::new();
+    for (m, &rf) in run.iter().enumerate() {
+        let shape = &inp.shapes[rf.chain as usize];
+        let (before, after) = (m == 0 && prev_exposed, m + 1 == run.len() && next_exposed);
+        let (taper_start, taper_end) = if rf.reversed {
+            (after, before)
+        } else {
+            (before, after)
+        };
+        let mut moved = offset_points(
+            shape,
+            !rf.reversed,
+            depth(first + m),
+            taper_start,
+            taper_end,
+        );
+        let n = moved.len();
+        let mut pins: Vec<usize> = shape.fixed.clone();
+        if rf.reversed {
+            moved.reverse();
+            pins = pins.iter().rev().map(|&p| n - 1 - p).collect();
+        }
+        let base = if pts.is_empty() {
+            0
+        } else {
+            // Both chains end on the shared junction; meet halfway between their offsets.
+            let last = pts.pop().unwrap_or(moved[0]);
+            moved[0] = [0.5 * (last[0] + moved[0][0]), 0.5 * (last[1] + moved[0][1])];
+            joints.push(pts.len());
+            pts.len()
+        };
+        fixed.extend(pins.into_iter().map(|p| base + p));
+        pts.extend(moved);
+    }
+    for j in joints {
+        if !sharp_at(&pts, j, JOINT_CORNER_COS) {
+            fixed.retain(|&p| p != j);
+        }
+    }
+    fixed.sort_unstable();
+    fixed.dedup();
+    fit(&pts, &fixed, inp.fit_tol)
+}
+
+/// Hidden junctions turning sharper than this (cosine) stay pinned as corners.
+const JOINT_CORNER_COS: f32 = 0.5;
 
 fn gap(a: P, b: P) -> f32 {
     (a[0] - b[0]).abs().max((a[1] - b[1]).abs())
@@ -395,6 +555,7 @@ impl Scene {
             .layers
             .iter()
             .flat_map(|l| &l.items)
+            .filter(|i| i.prim.is_none())
             .flat_map(|i| &i.subpaths)
             .flat_map(|c| &c.segs)
         {
@@ -483,11 +644,15 @@ impl Scene {
             };
             let _ = writeln!(out, r##"<g id="{id}" fill="#{h}">"##);
             for item in &layer.items {
+                if let Some(prim) = item.prim {
+                    self.write_primitive(&mut out, prim);
+                    continue;
+                }
                 out.push_str("<path ");
                 if let Some(w) = item.stroke {
                     let _ = write!(
                         out,
-                        r##"fill="none" stroke="#{h}" stroke-width="{}" stroke-linejoin="round" "##,
+                        r##"fill="none" stroke="#{h}" stroke-width="{}" stroke-linecap="round" stroke-linejoin="round" "##,
                         fmt_num((w * self.scale * 100.0).round() as i64)
                     );
                 } else if item.evenodd {
@@ -503,6 +668,49 @@ impl Scene {
         }
         out.push_str("</svg>\n");
         out
+    }
+
+    /// Writes a snapped shape as a native SVG element in source coordinates.
+    fn write_primitive(&self, out: &mut String, prim: Primitive) {
+        let n = |v: f32| fmt_num((v * self.scale * 100.0).round() as i64);
+        match prim {
+            Primitive::Ellipse { center, radius } if radius[0] == radius[1] => {
+                let _ = writeln!(
+                    out,
+                    r#"<circle cx="{}" cy="{}" r="{}"/>"#,
+                    n(center[0]),
+                    n(center[1]),
+                    n(radius[0])
+                );
+            }
+            Primitive::Ellipse { center, radius } => {
+                let _ = writeln!(
+                    out,
+                    r#"<ellipse cx="{}" cy="{}" rx="{}" ry="{}"/>"#,
+                    n(center[0]),
+                    n(center[1]),
+                    n(radius[0]),
+                    n(radius[1])
+                );
+            }
+            Primitive::Rect { min, max, r } => {
+                let _ = write!(
+                    out,
+                    r#"<rect x="{}" y="{}" width="{}" height="{}""#,
+                    n(min[0]),
+                    n(min[1]),
+                    n(max[0] - min[0]),
+                    n(max[1] - min[1])
+                );
+                if r > 0.0 {
+                    let _ = write!(out, r#" rx="{}""#, n(r));
+                }
+                out.push_str(
+                    "/>
+",
+                );
+            }
+        }
     }
 
     /// Writes one subpath with relative commands computed on rounded absolute coordinates,
