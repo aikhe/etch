@@ -2,6 +2,7 @@
 //! least-squares cubic fitting. Each shared chain is shaped exactly once, so both regions that
 //! reference it draw the identical curve.
 
+use crate::gradients::Gradient;
 use crate::mesh::{Chain, Mesh};
 use crate::options::Params;
 use crate::par;
@@ -98,11 +99,15 @@ pub fn shape_all(
     seg: &Segmentation,
     raster: &Raster,
     palette: &[[u8; 3]],
+    fills: &[Option<Gradient>],
     s: Shaping,
 ) -> Vec<Shape> {
-    let color = |region: u32| -> Option<[f32; 3]> {
-        (region != NONE)
-            .then(|| palette[seg.regions[region as usize].label as usize].map(f32::from))
+    // A side's paint at a point: its gradient there, or its flat palette color.
+    let paint = |region: u32, p: P| -> [f32; 3] {
+        match &fills[region as usize] {
+            Some(g) => g.color_at(p),
+            None => palette[seg.regions[region as usize].label as usize].map(f32::from),
+        }
     };
     par::map_range(mesh.chains.len(), |i| {
         let c = &mesh.chains[i];
@@ -111,9 +116,12 @@ pub fn shape_all(
             .iter()
             .map(|p| [p[0] as f32, p[1] as f32])
             .collect();
-        let target = match (color(c.left), color(c.right)) {
-            (Some(a), Some(b)) => subpixel(c, &lattice, seg, raster, a, b),
-            _ => lattice,
+        let target = if c.left != NONE && c.right != NONE {
+            subpixel(c, &lattice, seg, raster, &|p| {
+                (paint(c.left, p), paint(c.right, p))
+            })
+        } else {
+            lattice
         };
         if c.closed
             && let Some(prim) = primitives::detect(&target)
@@ -156,59 +164,10 @@ fn subpixel(
     lattice: &[P],
     seg: &Segmentation,
     raster: &Raster,
-    ca: [f32; 3],
-    cb: [f32; 3],
+    sides: &dyn Fn(P) -> ([f32; 3], [f32; 3]),
 ) -> Vec<P> {
-    let axis = [cb[0] - ca[0], cb[1] - ca[1], cb[2] - ca[2]];
-    let len2 = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2];
     let mut out = lattice.to_vec();
-    if len2 < 30.0 * 30.0 {
-        return out;
-    }
     let (w, h) = (raster.width as i64, raster.height as i64);
-    // Projection of a pixel; pixels of third regions read as the nearer side's pure value.
-    let field = |px: i64, py: i64| -> f32 {
-        let (px, py) = (px.clamp(0, w - 1), py.clamp(0, h - 1));
-        let id = seg.at(px, py);
-        let p = raster.rgb[(py * w + px) as usize];
-        let d = [
-            p[0] as f32 - ca[0],
-            p[1] as f32 - ca[1],
-            p[2] as f32 - ca[2],
-        ];
-        let t = ((d[0] * axis[0] + d[1] * axis[1] + d[2] * axis[2]) / len2).clamp(0.0, 1.0);
-        if id == c.left || id == c.right {
-            t
-        } else {
-            t.round()
-        }
-    };
-    let sample = |x: f32, y: f32| -> f32 {
-        let (fx, fy) = (x - 0.5, y - 0.5);
-        let (x0, y0) = (fx.floor(), fy.floor());
-        let (tx, ty) = (fx - x0, fy - y0);
-        let (x0, y0) = (x0 as i64, y0 as i64);
-        let top = field(x0, y0) * (1.0 - tx) + field(x0 + 1, y0) * tx;
-        let bottom = field(x0, y0 + 1) * (1.0 - tx) + field(x0 + 1, y0 + 1) * tx;
-        top * (1.0 - ty) + bottom * ty
-    };
-    // Projection of an own-region pixel; `None` for third regions and outside the image.
-    let own = |px: i64, py: i64| -> Option<f32> {
-        if px < 0 || py < 0 || px >= w || py >= h {
-            return None;
-        }
-        let id = seg.at(px, py);
-        if id != c.left && id != c.right {
-            return None;
-        }
-        let p = raster.rgb[(py * w + px) as usize];
-        let d = [
-            p[0] as f32 - ca[0],
-            p[1] as f32 - ca[1],
-            p[2] as f32 - ca[2],
-        ];
-        Some(((d[0] * axis[0] + d[1] * axis[1] + d[2] * axis[2]) / len2).clamp(0.0, 1.0))
-    };
     const STEP: f32 = 0.125;
     const REACH: i32 = 6;
     let n = lattice.len();
@@ -218,6 +177,49 @@ fn subpixel(
         1..n.saturating_sub(1)
     };
     for i in range {
+        let (ca, cb) = sides(lattice[i]);
+        let axis = [cb[0] - ca[0], cb[1] - ca[1], cb[2] - ca[2]];
+        let len2 = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2];
+        if len2 < 30.0 * 30.0 {
+            continue;
+        }
+        let project = |px: i64, py: i64| -> f32 {
+            let p = raster.rgb[(py * w + px) as usize];
+            let d = [
+                p[0] as f32 - ca[0],
+                p[1] as f32 - ca[1],
+                p[2] as f32 - ca[2],
+            ];
+            ((d[0] * axis[0] + d[1] * axis[1] + d[2] * axis[2]) / len2).clamp(0.0, 1.0)
+        };
+        // Projection of a pixel; pixels of third regions read as the nearer side's pure value.
+        let field = |px: i64, py: i64| -> f32 {
+            let (px, py) = (px.clamp(0, w - 1), py.clamp(0, h - 1));
+            let id = seg.at(px, py);
+            let t = project(px, py);
+            if id == c.left || id == c.right {
+                t
+            } else {
+                t.round()
+            }
+        };
+        let sample = |x: f32, y: f32| -> f32 {
+            let (fx, fy) = (x - 0.5, y - 0.5);
+            let (x0, y0) = (fx.floor(), fy.floor());
+            let (tx, ty) = (fx - x0, fy - y0);
+            let (x0, y0) = (x0 as i64, y0 as i64);
+            let top = field(x0, y0) * (1.0 - tx) + field(x0 + 1, y0) * tx;
+            let bottom = field(x0, y0 + 1) * (1.0 - tx) + field(x0 + 1, y0 + 1) * tx;
+            top * (1.0 - ty) + bottom * ty
+        };
+        // Projection of an own-region pixel; `None` for third regions and outside the image.
+        let own = |px: i64, py: i64| -> Option<f32> {
+            if px < 0 || py < 0 || px >= w || py >= h {
+                return None;
+            }
+            let id = seg.at(px, py);
+            (id == c.left || id == c.right).then(|| project(px, py))
+        };
         // A three-step window gives a stable normal across lattice stairs.
         let k = if c.closed {
             3.min(n / 2)
@@ -988,7 +990,7 @@ mod tests {
             .iter()
             .map(|p| [p[0] as f32, p[1] as f32])
             .collect();
-        let moved = subpixel(chain, &lattice, &seg, &raster, [0.0; 3], [255.0; 3]);
+        let moved = subpixel(chain, &lattice, &seg, &raster, &|_| ([0.0; 3], [255.0; 3]));
         for p in &moved[1..moved.len() - 1] {
             assert!((p[0] - 4.7).abs() < 0.12, "x = {}", p[0]);
         }

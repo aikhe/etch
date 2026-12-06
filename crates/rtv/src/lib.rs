@@ -12,9 +12,11 @@
 
 mod color;
 mod curves;
+mod gradients;
 mod mesh;
 mod options;
 mod par;
+mod polish;
 mod preprocess;
 mod primitives;
 mod quantize;
@@ -94,6 +96,7 @@ pub struct Stats {
     pub paths: usize,
     pub cubics: usize,
     pub lines: usize,
+    pub gradients: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -123,6 +126,7 @@ pub fn trace(image: &Image, options: &Options) -> Trace {
     let svg = scene.to_svg(options.trim);
     timer.lap("svg");
     stats.paths = scene.path_count();
+    stats.gradients = scene.gradients.len();
     (stats.cubics, stats.lines) = scene.segment_counts();
     Trace {
         svg,
@@ -144,6 +148,8 @@ fn build(image: &Image, options: &Options) -> (svg::Scene, Stats, Timer) {
     };
     let params = options::Params::resolve(preset, options);
     let (mut raster, scale) = preprocess::fit_budget(raster, params.pixel_budget);
+    // Gradient fits and polish measure against the unfiltered pixels.
+    let source = (params.gradients || params.polish).then(|| raster.clone());
     if image_stats.noisy_flat() {
         // Compression ringing and block noise around flat fills.
         preprocess::bilateral(&mut raster, 1.5, 40.0);
@@ -163,15 +169,36 @@ fn build(image: &Image, options: &Options) -> (svg::Scene, Stats, Timer) {
     timer.lap("quantize");
 
     let mut seg = segment::segment(&raster, &deblended, &palette, &params);
-    let palette = segment::compact(&mut seg, &palette);
     timer.lap("segment");
+    let fills = match &source {
+        Some(src) if params.gradients => {
+            let fills = gradients::apply(&mut seg, &palette, &raster, src);
+            timer.lap("gradients");
+            fills
+        }
+        _ => vec![None; seg.regions.len()],
+    };
+    let palette = segment::compact(&mut seg, &palette);
 
     let mesh = mesh::build(&seg);
     timer.lap("mesh");
 
     let shaping = curves::Shaping::from_params(&params);
-    let shapes = curves::shape_all(&mesh, &seg, &raster, &palette, shaping);
+    let mut shapes = curves::shape_all(&mesh, &seg, &raster, &palette, &fills, shaping);
     timer.lap("curves");
+    let polish_source = source.as_ref().filter(|_| params.polish);
+    if let Some(src) = polish_source {
+        polish::nudge(
+            &mut shapes,
+            &mesh,
+            &seg,
+            src,
+            &palette,
+            &fills,
+            params.fit_tol,
+        );
+        timer.lap("nudge");
+    }
 
     // Line art with fills allowed gets centerline strokes in place of thin ink regions.
     let ink = (preset == Preset::Lineart && !options.flat && options.layout == Layout::Stacked)
@@ -189,11 +216,12 @@ fn build(image: &Image, options: &Options) -> (svg::Scene, Stats, Timer) {
         timer.lap("strokes");
     }
 
-    let scene = svg::build_scene(&svg::SceneInput {
+    let mut scene = svg::build_scene(&svg::SceneInput {
         mesh: &mesh,
         shapes: &shapes,
         seg: &seg,
         palette: &palette,
+        fills: &fills,
         layout: options.layout,
         background: options.background,
         seam: params.seam,
@@ -205,6 +233,13 @@ fn build(image: &Image, options: &Options) -> (svg::Scene, Stats, Timer) {
         ink: ink.as_ref(),
     });
     timer.lap("scene");
+    if let Some(src) = polish_source {
+        // A fixed palette is the caller's to keep.
+        if params.fixed_palette.is_none() {
+            polish::recolor(&mut scene, src);
+        }
+        timer.lap("recolor");
+    }
     let stats = Stats {
         preset,
         work_size: (raster.width as u32, raster.height as u32),
@@ -289,7 +324,10 @@ mod tests {
                         }
                         let a = hits as f32 / (ss * ss) as f32;
                         let p = &mut px[y * w + x];
-                        for (ch, &col) in p[..3].iter_mut().zip(&layer.color) {
+                        let svg::Paint::Solid(color) = layer.paint else {
+                            panic!("test scenes are flat");
+                        };
+                        for (ch, &col) in p[..3].iter_mut().zip(&color) {
                             *ch = col as f32 * a + *ch * (1.0 - a);
                         }
                         p[3] = a + p[3] * (1.0 - a);

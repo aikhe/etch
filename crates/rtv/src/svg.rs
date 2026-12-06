@@ -4,8 +4,10 @@ use std::fmt::Write as _;
 
 use crate::color::hex;
 use crate::curves::{Curve, P, Seg, Shape, fit, offset_points, sharp_at};
+use crate::gradients::{Geometry, Gradient, rgb8};
 use crate::mesh::{Mesh, Ref};
 use crate::options::{Background, Layout, Seam};
+use crate::par;
 use crate::primitives::Primitive;
 use crate::segment::{NONE, Segmentation};
 use crate::strokes::Ink;
@@ -20,10 +22,18 @@ pub struct Item {
     pub prim: Option<Primitive>,
 }
 
-/// Contiguous paint-order run of a single color.
+/// How a layer is filled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Paint {
+    Solid([u8; 3]),
+    /// Index into `Scene::gradients`.
+    Gradient(usize),
+}
+
+/// Contiguous paint-order run of one solid color, or a single gradient-filled item.
 #[derive(Clone, Debug)]
 pub struct Layer {
-    pub color: [u8; 3],
+    pub paint: Paint,
     pub items: Vec<Item>,
 }
 
@@ -33,8 +43,9 @@ pub struct Scene {
     pub height: u32,
     /// Processing-to-source coordinate factor applied on output.
     pub scale: f32,
-    pub background: Option<[u8; 3]>,
+    pub background: Option<Paint>,
     pub layers: Vec<Layer>,
+    pub gradients: Vec<Gradient>,
 }
 
 pub struct SceneInput<'a> {
@@ -42,6 +53,8 @@ pub struct SceneInput<'a> {
     pub shapes: &'a [Shape],
     pub seg: &'a Segmentation,
     pub palette: &'a [[u8; 3]],
+    /// Per region: its gradient fill, if any.
+    pub fills: &'a [Option<Gradient>],
     pub layout: Layout,
     pub background: Background,
     pub seam: Seam,
@@ -83,6 +96,52 @@ pub fn background_label(seg: &Segmentation) -> Option<u16> {
         .into_iter()
         .max_by_key(|&(l, c)| (c, std::cmp::Reverse(l)))
         .map(|(l, _)| l)
+}
+
+/// Where a fill's paint comes from: a palette label, or a gradient region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Source {
+    Label(u16),
+    Region(u32),
+}
+
+/// The backdrop paint: the palette label owning most opaque border pixels, unless a single
+/// gradient region owns more, in which case that region is the backdrop. `None` when the
+/// border is mostly transparent.
+fn backdrop(seg: &Segmentation, fills: &[Option<Gradient>]) -> Option<Source> {
+    let label = background_label(seg)?;
+    let (w, h) = (seg.width as i64, seg.height as i64);
+    let mut counts = std::collections::HashMap::<Source, u32>::new();
+    let mut visit = |x: i64, y: i64| {
+        let r = seg.at(x, y);
+        if r != NONE {
+            let src = match fills[r as usize] {
+                Some(_) => Source::Region(r),
+                None => Source::Label(seg.regions[r as usize].label),
+            };
+            *counts.entry(src).or_default() += 1;
+        }
+    };
+    for x in 0..w {
+        visit(x, 0);
+        visit(x, h - 1);
+    }
+    for y in 0..h {
+        visit(0, y);
+        visit(w - 1, y);
+    }
+    let flat = counts.get(&Source::Label(label)).copied().unwrap_or(0);
+    counts
+        .into_iter()
+        .filter(|&(src, c)| matches!(src, Source::Region(_)) && c > flat)
+        .max_by_key(|&(src, c)| {
+            let r = match src {
+                Source::Region(r) => r,
+                Source::Label(_) => u32::MAX,
+            };
+            (c, std::cmp::Reverse(r))
+        })
+        .map_or(Some(Source::Label(label)), |(src, _)| Some(src))
 }
 
 fn other_side(mesh: &Mesh, rf: Ref) -> (u32, usize) {
@@ -160,8 +219,19 @@ pub fn build_scene(inp: &SceneInput) -> Scene {
         mesh, seg, palette, ..
     } = *inp;
     let n = seg.regions.len();
-    let bg = background_label(seg);
-    let is_bg = |r: usize| bg == Some(seg.regions[r].label) && seg.regions[r].touches_border;
+    let fills = inp.fills;
+    let back = backdrop(seg, fills);
+    let bg = match back {
+        Some(Source::Label(l)) => Some(l),
+        _ => None,
+    };
+    let is_bg = |r: usize| match back {
+        Some(Source::Label(l)) => {
+            fills[r].is_none() && l == seg.regions[r].label && seg.regions[r].touches_border
+        }
+        Some(Source::Region(q)) => q as usize == r,
+        None => false,
+    };
     let stroked = |r: usize| inp.ink.is_some_and(|ink| ink.stroked[r]);
     // Paper-colored holes enclosed only by stroked ink vanish into the backdrop.
     let enclosed_paper = |r: usize| {
@@ -177,9 +247,9 @@ pub fn build_scene(inp: &SceneInput) -> Scene {
             (inp.background == Background::Keep || !is_bg(r)) && !stroked(r) && !enclosed_paper(r)
         })
         .collect();
-    let backdrop = match (inp.background, bg) {
-        (Background::Fill, Some(l)) => Some(palette[l as usize]),
-        _ => None,
+    let source = |r: usize| match fills[r] {
+        Some(_) => Source::Region(r as u32),
+        None => Source::Label(seg.regions[r].label),
     };
 
     let mut label_area = vec![0u64; palette.len()];
@@ -194,7 +264,7 @@ pub fn build_scene(inp: &SceneInput) -> Scene {
     }
 
     let mut order: Vec<usize> = (0..n).filter(|&r| emitted[r]).collect();
-    let mut items: Vec<(u16, Item)> = Vec::new();
+    let mut items: Vec<(Source, Item)> = Vec::new();
     match inp.layout {
         Layout::Cutouts => {
             order.sort_by_key(|&r| {
@@ -204,7 +274,8 @@ pub fn build_scene(inp: &SceneInput) -> Scene {
                     r,
                 )
             });
-            for &r in &order {
+            let built = par::map_range(order.len(), |k| {
+                let r = order[k];
                 let b = &mesh.boundaries[r];
                 let mut subpaths = vec![loop_curve(inp, &b.outer, None)];
                 subpaths.extend(b.holes.iter().map(|h| loop_curve(inp, h, None)));
@@ -218,16 +289,17 @@ pub fn build_scene(inp: &SceneInput) -> Scene {
                 } else {
                     None
                 };
-                items.push((
-                    seg.regions[r].label,
+                (
+                    source(r),
                     Item {
                         evenodd: subpaths.len() > 1,
                         subpaths,
                         stroke: None,
                         prim,
                     },
-                ));
-            }
+                )
+            });
+            items.extend(built);
         }
         Layout::Stacked => {
             let parent = parents(mesh);
@@ -251,7 +323,10 @@ pub fn build_scene(inp: &SceneInput) -> Scene {
                 .enumerate()
                 .any(|(i, c)| c.right == NONE && mesh.on_hole[i][0]);
             let thickness = thickness(mesh, seg);
-            for &r in &order {
+            // Regions shape independently; tucked runs refit, so this runs in parallel.
+            let built = par::map_range(order.len(), |k| {
+                let r = order[k];
+                let mut out = Vec::with_capacity(1);
                 let b = &mesh.boundaries[r];
                 // Tuck depth per outer chain: zero unless the neighbor paints above this region,
                 // and never deeper than a fraction of that neighbor's thickness. Ink strokes paint
@@ -290,13 +365,13 @@ pub fn build_scene(inp: &SceneInput) -> Scene {
                 if interior_none {
                     subpaths.extend(b.holes.iter().map(|h| loop_curve(inp, h, None)));
                 }
-                let label = seg.regions[r].label;
+                let label = source(r);
                 let prim = if subpaths.len() == 1 && !tucked.iter().any(|&t| t) {
                     primitive(inp, &b.outer)
                 } else {
                     None
                 };
-                items.push((
+                out.push((
                     label,
                     Item {
                         evenodd: subpaths.len() > 1,
@@ -314,7 +389,7 @@ pub fn build_scene(inp: &SceneInput) -> Scene {
                         .map(|(&rf, _)| ref_curve(inp, rf))
                         .collect();
                     let depth = under.iter().map(|u| u.depth).fold(0f32, f32::max);
-                    items.push((
+                    out.push((
                         label,
                         Item {
                             subpaths,
@@ -324,20 +399,38 @@ pub fn build_scene(inp: &SceneInput) -> Scene {
                         },
                     ));
                 }
-            }
+                out
+            });
+            items.extend(built.into_iter().flatten());
         }
     }
 
     if let Some(ink) = inp.ink {
-        items.extend(ink_items(ink));
+        items.extend(
+            ink_items(ink)
+                .into_iter()
+                .map(|(l, item)| (Source::Label(l), item)),
+        );
     }
     let mut layers: Vec<Layer> = Vec::new();
-    for (label, item) in items {
-        let color = palette[label as usize];
+    let mut gradients = Vec::new();
+    let mut paint = |src: Source| match src {
+        Source::Label(l) => Paint::Solid(palette[l as usize]),
+        Source::Region(r) => {
+            gradients.push(fills[r as usize].clone().expect("gradient region"));
+            Paint::Gradient(gradients.len() - 1)
+        }
+    };
+    let background = match (inp.background, back) {
+        (Background::Fill, Some(src)) => Some(paint(src)),
+        _ => None,
+    };
+    for (src, item) in items {
+        let p = paint(src);
         match layers.last_mut() {
-            Some(l) if l.color == color => l.items.push(item),
+            Some(l) if l.paint == p && matches!(p, Paint::Solid(_)) => l.items.push(item),
             _ => layers.push(Layer {
-                color,
+                paint: p,
                 items: vec![item],
             }),
         }
@@ -346,8 +439,9 @@ pub fn build_scene(inp: &SceneInput) -> Scene {
         width: inp.width,
         height: inp.height,
         scale: inp.scale,
-        background: backdrop,
+        background,
         layers,
+        gradients,
     }
 }
 
@@ -625,38 +719,70 @@ impl Scene {
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="{vw}" height="{vh}" viewBox="{vx} {vy} {vw} {vh}">"#
         );
         out.push('\n');
+        if !self.gradients.is_empty() {
+            out.push_str(
+                "<defs>
+",
+            );
+            for (k, g) in self.gradients.iter().enumerate() {
+                self.write_gradient(&mut out, k, g);
+            }
+            out.push_str(
+                "</defs>
+",
+            );
+        }
         if let Some(bg) = self.background {
             let _ = writeln!(
                 out,
-                r##"<rect x="{vx}" y="{vy}" width="{vw}" height="{vh}" fill="#{}"/>"##,
-                hex(bg)
+                r#"<rect x="{vx}" y="{vy}" width="{vw}" height="{vh}" fill="{}"/>"#,
+                paint_ref(bg)
             );
         }
         let mut seen = std::collections::HashMap::<[u8; 3], u32>::new();
         for layer in &self.layers {
-            let h = hex(layer.color);
-            let k = seen.entry(layer.color).or_default();
-            *k += 1;
-            let id = if *k == 1 {
-                format!("color-{h}")
-            } else {
-                format!("color-{h}-{k}")
+            let fill = paint_ref(layer.paint);
+            let grouped = match layer.paint {
+                Paint::Solid(color) => {
+                    let h = hex(color);
+                    let k = seen.entry(color).or_default();
+                    *k += 1;
+                    let id = if *k == 1 {
+                        format!("color-{h}")
+                    } else {
+                        format!("color-{h}-{k}")
+                    };
+                    let _ = writeln!(out, r#"<g id="{id}" fill="{fill}">"#);
+                    true
+                }
+                Paint::Gradient(_) => false,
             };
-            let _ = writeln!(out, r##"<g id="{id}" fill="#{h}">"##);
+            // Ungrouped gradient items carry their own fill.
+            let own = if grouped {
+                String::new()
+            } else {
+                format!(r#" fill="{fill}""#)
+            };
             for item in &layer.items {
                 if let Some(prim) = item.prim {
-                    self.write_primitive(&mut out, prim);
+                    self.write_primitive(&mut out, prim, &own);
                     continue;
                 }
                 out.push_str("<path ");
                 if let Some(w) = item.stroke {
                     let _ = write!(
                         out,
-                        r##"fill="none" stroke="#{h}" stroke-width="{}" stroke-linecap="round" stroke-linejoin="round" "##,
+                        r#"fill="none" stroke="{fill}" stroke-width="{}" stroke-linecap="round" stroke-linejoin="round" "#,
                         fmt_num((w * self.scale * 100.0).round() as i64)
                     );
-                } else if item.evenodd {
-                    out.push_str(r#"fill-rule="evenodd" "#);
+                } else {
+                    if !own.is_empty() {
+                        out.push_str(&own[1..]);
+                        out.push(' ');
+                    }
+                    if item.evenodd {
+                        out.push_str(r#"fill-rule="evenodd" "#);
+                    }
                 }
                 out.push_str("d=\"");
                 for c in &item.subpaths {
@@ -664,20 +790,70 @@ impl Scene {
                 }
                 out.push_str("\"/>\n");
             }
-            out.push_str("</g>\n");
+            if grouped {
+                out.push_str("</g>\n");
+            }
         }
         out.push_str("</svg>\n");
         out
     }
 
+    /// Writes gradient `k` in user space (source pixels). Bounding-box units would hinge on
+    /// how a renderer measures cubic bounds (tight in browsers, control points in resvg).
+    fn write_gradient(&self, out: &mut String, k: usize, g: &Gradient) {
+        let n = |v: f32| fmt_num((v * self.scale * 100.0).round() as i64);
+        match g.geometry {
+            Geometry::Linear { from, to } => {
+                let _ = write!(
+                    out,
+                    r#"<linearGradient id="g{k}" gradientUnits="userSpaceOnUse" x1="{}" y1="{}" x2="{}" y2="{}">"#,
+                    n(from[0]),
+                    n(from[1]),
+                    n(to[0]),
+                    n(to[1])
+                );
+            }
+            Geometry::Radial {
+                center,
+                axes: [a, b],
+            } => {
+                // The unit circle maps onto the ellipse through gradientTransform.
+                let m = [a[0], a[1], b[0], b[1], center[0], center[1]];
+                let _ = write!(
+                    out,
+                    r#"<radialGradient id="g{k}" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="matrix({})">"#,
+                    m.map(n).join(" ")
+                );
+            }
+        }
+        for stop in &g.stops {
+            let _ = write!(
+                out,
+                r##"<stop offset="{}" stop-color="#{}"/>"##,
+                fmt_frac(stop.offset),
+                hex(rgb8(stop.color))
+            );
+        }
+        out.push_str(match g.geometry {
+            Geometry::Linear { .. } => {
+                "</linearGradient>
+"
+            }
+            Geometry::Radial { .. } => {
+                "</radialGradient>
+"
+            }
+        });
+    }
+
     /// Writes a snapped shape as a native SVG element in source coordinates.
-    fn write_primitive(&self, out: &mut String, prim: Primitive) {
+    fn write_primitive(&self, out: &mut String, prim: Primitive, fill: &str) {
         let n = |v: f32| fmt_num((v * self.scale * 100.0).round() as i64);
         match prim {
             Primitive::Ellipse { center, radius } if radius[0] == radius[1] => {
                 let _ = writeln!(
                     out,
-                    r#"<circle cx="{}" cy="{}" r="{}"/>"#,
+                    r#"<circle cx="{}" cy="{}" r="{}"{fill}/>"#,
                     n(center[0]),
                     n(center[1]),
                     n(radius[0])
@@ -686,7 +862,7 @@ impl Scene {
             Primitive::Ellipse { center, radius } => {
                 let _ = writeln!(
                     out,
-                    r#"<ellipse cx="{}" cy="{}" rx="{}" ry="{}"/>"#,
+                    r#"<ellipse cx="{}" cy="{}" rx="{}" ry="{}"{fill}/>"#,
                     n(center[0]),
                     n(center[1]),
                     n(radius[0]),
@@ -705,10 +881,8 @@ impl Scene {
                 if r > 0.0 {
                     let _ = write!(out, r#" rx="{}""#, n(r));
                 }
-                out.push_str(
-                    "/>
-",
-                );
+                out.push_str(fill);
+                out.push_str("/>\n");
             }
         }
     }
@@ -790,6 +964,34 @@ fn cubic_extrema(b: [P; 4]) -> Vec<P> {
         }
     }
     out
+}
+
+/// SVG fill value for a paint.
+fn paint_ref(p: Paint) -> String {
+    match p {
+        Paint::Solid(c) => format!("#{}", hex(c)),
+        Paint::Gradient(g) => format!("url(#g{g})"),
+    }
+}
+
+/// Formats a unit-scale value with four decimals: `0.3125 -> .3125`, `1.0 -> 1`.
+fn fmt_frac(v: f32) -> String {
+    let t = (v as f64 * 10_000.0).round() as i64;
+    let neg = t < 0;
+    let a = t.unsigned_abs();
+    let (int, frac) = (a / 10_000, a % 10_000);
+    let mut s = String::new();
+    if neg {
+        s.push('-');
+    }
+    if int > 0 || frac == 0 {
+        let _ = write!(s, "{int}");
+    }
+    if frac > 0 {
+        let digits = format!("{frac:04}");
+        let _ = write!(s, ".{}", digits.trim_end_matches('0'));
+    }
+    s
 }
 
 /// Formats hundredths compactly: `1250 -> 12.5`, `-5 -> -.05`, `0 -> 0`.

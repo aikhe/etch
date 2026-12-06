@@ -1,0 +1,1151 @@
+//! Ultra-detail polish against the unfiltered source.
+//!
+//! - Chain nudges: the points of each shared chain move along their normals toward the edge
+//!   the source shows there, found from the coverage integral across the edge. Moves are
+//!   smoothed along the chain, pinned at junctions and corners, refit, and kept only when a
+//!   local anti-aliased render of the two sides beats the old curve. A few damped passes run,
+//!   each in parallel across chains.
+//! - Paint solve: the finished scene is rasterized with exact area coverage and composited in
+//!   paint order, then every solid color and gradient stop becomes the least-squares fit of the
+//!   source pixels it paints.
+
+use crate::curves::{Curve, P, Seg, Shape, fit};
+use crate::gradients::Gradient;
+use crate::mesh::Mesh;
+use crate::par;
+use crate::preprocess::Raster;
+use crate::segment::{NONE, Segmentation};
+use crate::svg::{Item, Paint, Scene};
+
+/// Damping of each nudge pass.
+const PASSES: [f32; 3] = [0.8, 0.5, 0.3];
+/// Half-width (px) of the source window integrated across an edge.
+const REACH: f32 = 2.0;
+/// Largest move (px) of a point in one pass.
+const MAX_STEP: f32 = 0.5;
+/// Gaussian sigma (points) smoothing the moves along a chain.
+const STEP_SIGMA: f32 = 1.5;
+/// Moves fade in over this many points from each pinned junction or corner, so the narrow
+/// wedges that meet there keep their shape.
+const PIN_TAPER: f32 = 8.0;
+/// Squared error (sRGB², summed over channels) a nudge must save per curve segment it adds.
+const SEG_COST: f64 = 10_000.0;
+/// Width (px) of the ribbon that stands in for a side's fill next to its chain.
+const RIBBON: f32 = 3.0;
+/// Pixels whose centers lie this close (px) to a chain score its placement.
+const STRIP: f32 = 1.5;
+/// Scored pixels keep this far (px) from the junctions that end a chain.
+const END_CLEARANCE: f32 = 2.5;
+/// Side colors closer than this (sRGB distance) leave no edge to place.
+const MIN_CONTRAST: f32 = 30.0;
+/// Curve flattening tolerance (px).
+const FLAT_TOL: f32 = 0.05;
+/// Entries kept per pixel while compositing; the weakest drops when a fifth arrives.
+const MAX_LAYERS: usize = 4;
+
+/// Signed-area coverage accumulator over the pixel window `[x0, x0 + w) × [y0, y0 + h)`.
+/// Every directed edge adds the area it bounds to the right, so a closed outline leaves its
+/// exact winding-weighted pixel coverage once each row is prefix-summed.
+struct Coverage {
+    x0: f32,
+    y0: f32,
+    w: usize,
+    h: usize,
+    acc: Vec<f32>,
+}
+
+impl Coverage {
+    fn new(x0: i64, y0: i64, w: usize, h: usize) -> Self {
+        Self {
+            x0: x0 as f32,
+            y0: y0 as f32,
+            w,
+            h,
+            acc: vec![0.0; (w + 1) * h],
+        }
+    }
+
+    fn line(&mut self, a: P, b: P) {
+        let (x0, y0, w) = (self.x0 as i64, self.y0 as i64, self.w);
+        let acc = &mut self.acc;
+        pieces(
+            a,
+            b,
+            self.y0,
+            self.y0 + self.h as f32,
+            |row, col, dy, xf| {
+                let at = (row - y0) as usize * (w + 1);
+                let col = col - x0;
+                if col < 0 {
+                    acc[at] += dy;
+                } else if (col as usize) < w {
+                    acc[at + col as usize] += dy * (1.0 - xf);
+                    acc[at + col as usize + 1] += dy * xf;
+                }
+            },
+        );
+    }
+
+    /// Per-pixel coverage under the nonzero or even-odd rule.
+    fn finish(self, evenodd: bool) -> Vec<f32> {
+        let mut out = Vec::with_capacity(self.w * self.h);
+        for row in self.acc.chunks_exact(self.w + 1) {
+            let mut sum = 0.0f32;
+            for &a in &row[..self.w] {
+                sum += a;
+                let wind = sum.abs();
+                out.push(if evenodd {
+                    let m = wind % 2.0;
+                    if m > 1.0 { 2.0 - m } else { m }
+                } else {
+                    wind.min(1.0)
+                });
+            }
+        }
+        out
+    }
+}
+
+/// Splits the edge `a → b` at every pixel row and column it crosses, clipped to rows
+/// `[y0, y1)`, and calls `f(row, col, dy, xf)` per piece: its cell, its signed height, and
+/// the mean x offset of the piece inside that cell. A piece adds `dy * (1 - xf)` of coverage
+/// to its own cell and `dy` to every cell right of it.
+fn pieces(a: P, b: P, y0: f32, y1: f32, mut f: impl FnMut(i64, i64, f32, f32)) {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    if dy == 0.0 || a[1].max(b[1]) <= y0 || a[1].min(b[1]) >= y1 {
+        return;
+    }
+    let (ta, tb) = ((y0 - a[1]) / dy, (y1 - a[1]) / dy);
+    let (t0, t1) = (ta.min(tb).max(0.0), ta.max(tb).min(1.0));
+    let at = |t: f32| [a[0] + dx * t, a[1] + dy * t];
+    // Parameter of the next grid line along one axis.
+    let next = |v: f32, d: f32, o: f32| {
+        if d > 0.0 {
+            (v.floor() + 1.0 - o) / d
+        } else if d < 0.0 {
+            (v.ceil() - 1.0 - o) / d
+        } else {
+            f32::INFINITY
+        }
+    };
+    let mut t = t0;
+    while t < t1 {
+        let p = at(t);
+        let mut tn = next(p[0], dx, a[0]).min(next(p[1], dy, a[1])).min(t1);
+        if tn <= t {
+            tn = (t + 1e-5).min(t1);
+        }
+        let q = at(tn);
+        let mid = [0.5 * (p[0] + q[0]), 0.5 * (p[1] + q[1])];
+        let row = (mid[1].floor() as i64).clamp(y0 as i64, y1.ceil() as i64 - 1);
+        let col = mid[0].floor();
+        f(row, col as i64, q[1] - p[1], mid[0] - col);
+        t = tn;
+    }
+}
+
+/// Nonzero coverage of the closed outline `pts` at `pixels` (`(y, x)`, sorted): the same
+/// accumulation as `Coverage`, kept sparse so the cost follows the outline, not its area.
+fn coverage_at(pts: &[P], pixels: &[(i64, i64)]) -> Vec<f32> {
+    let (Some(first), Some(last)) = (pixels.first(), pixels.last()) else {
+        return Vec::new();
+    };
+    let (y0, y1) = (first.0 as f32, (last.0 + 1) as f32);
+    let mut cells: Vec<(i64, i64, f32)> = Vec::new();
+    for k in 0..pts.len() {
+        pieces(
+            pts[k],
+            pts[(k + 1) % pts.len()],
+            y0,
+            y1,
+            |row, col, dy, xf| {
+                cells.push((row, col, dy * (1.0 - xf)));
+                cells.push((row, col + 1, dy * xf));
+            },
+        );
+    }
+    cells.sort_unstable_by_key(|c| (c.0, c.1));
+    let mut out = Vec::with_capacity(pixels.len());
+    let (mut k, mut row, mut sum) = (0, i64::MIN, 0f32);
+    for &(y, x) in pixels {
+        if y != row {
+            row = y;
+            sum = 0.0;
+            while k < cells.len() && cells[k].0 < y {
+                k += 1;
+            }
+        }
+        while k < cells.len() && cells[k].0 == y && cells[k].1 <= x {
+            sum += cells[k].2;
+            k += 1;
+        }
+        out.push(sum.abs().min(1.0));
+    }
+    out
+}
+
+/// The curve as a polyline within `FLAT_TOL`, starting at its start point.
+fn flatten(c: &Curve) -> Vec<P> {
+    let mut out = vec![c.start];
+    let mut from = c.start;
+    for s in &c.segs {
+        match *s {
+            Seg::Line(p) => out.push(p),
+            Seg::Cubic(a, b, p) => {
+                let dd =
+                    |u: P, v: P, w: P| (u[0] - 2.0 * v[0] + w[0]).hypot(u[1] - 2.0 * v[1] + w[1]);
+                let bend = dd(from, a, b).max(dd(a, b, p));
+                let n = ((0.75 * bend / FLAT_TOL).sqrt().ceil() as usize).clamp(1, 64);
+                for k in 1..=n {
+                    let t = k as f32 / n as f32;
+                    let mt = 1.0 - t;
+                    let (w0, w1, w2, w3) =
+                        (mt * mt * mt, 3.0 * mt * mt * t, 3.0 * mt * t * t, t * t * t);
+                    out.push([
+                        w0 * from[0] + w1 * a[0] + w2 * b[0] + w3 * p[0],
+                        w0 * from[1] + w1 * a[1] + w2 * b[1] + w3 * p[1],
+                    ]);
+                }
+            }
+        }
+        from = s.end();
+    }
+    out
+}
+
+/// A region's paint at a point: its gradient there, or its flat palette color.
+fn region_paint(
+    seg: &Segmentation,
+    palette: &[[u8; 3]],
+    fills: &[Option<Gradient>],
+    r: u32,
+    p: P,
+) -> [f32; 3] {
+    match &fills[r as usize] {
+        Some(g) => g.color_at(p),
+        None => palette[seg.regions[r as usize].label as usize].map(f32::from),
+    }
+}
+
+/// What a nudge reads: the segmentation, the source, and each region's paint.
+struct Ctx<'a> {
+    seg: &'a Segmentation,
+    source: &'a Raster,
+    paint: &'a (dyn Fn(u32, P) -> [f32; 3] + Sync),
+    fit_tol: f32,
+}
+
+/// Damped passes of error-gated chain nudges. Chains bordering transparency or snapped to a
+/// primitive stay as they are.
+pub fn nudge(
+    shapes: &mut [Shape],
+    mesh: &Mesh,
+    seg: &Segmentation,
+    source: &Raster,
+    palette: &[[u8; 3]],
+    fills: &[Option<Gradient>],
+    fit_tol: f32,
+) {
+    let paint = |r: u32, p: P| region_paint(seg, palette, fills, r, p);
+    let ctx = Ctx {
+        seg,
+        source,
+        paint: &paint,
+        fit_tol,
+    };
+    for damp in PASSES {
+        let moved: Vec<Option<(Vec<P>, Curve)>> = par::map_range(shapes.len(), |i| {
+            let c = &mesh.chains[i];
+            if c.left == NONE || c.right == NONE {
+                return None;
+            }
+            propose(&shapes[i], [c.left, c.right], c.closed, &ctx, damp)
+        });
+        let mut any = false;
+        for (shape, m) in shapes.iter_mut().zip(moved) {
+            if let Some((points, curve)) = m {
+                shape.points = points;
+                shape.curve = curve;
+                any = true;
+            }
+        }
+        if !any {
+            break;
+        }
+    }
+}
+
+/// One nudge of a chain with `[left, right]` regions, or `None` when nothing moves or the
+/// moved curve renders no better.
+fn propose(
+    shape: &Shape,
+    sides: [u32; 2],
+    closed: bool,
+    ctx: &Ctx,
+    damp: f32,
+) -> Option<(Vec<P>, Curve)> {
+    let pts = &shape.points;
+    let n = pts.len();
+    if shape.prim.is_some() || n < 4 {
+        return None;
+    }
+    let periodic = shape.fixed.is_empty();
+    let at = |i: isize| {
+        if periodic {
+            pts[i.rem_euclid(n as isize) as usize]
+        } else {
+            pts[i.clamp(0, n as isize - 1) as usize]
+        }
+    };
+    let old = flatten(&shape.curve);
+    let mut normal = vec![[0f32; 2]; n];
+    let mut step = vec![0f32; n];
+    for i in 0..n {
+        let t = [
+            at(i as isize + 2)[0] - at(i as isize - 2)[0],
+            at(i as isize + 2)[1] - at(i as isize - 2)[1],
+        ];
+        let len = t[0].hypot(t[1]);
+        if len < 1e-6 {
+            continue;
+        }
+        // Right-hand normal: into the right region.
+        normal[i] = [-t[1] / len, t[0] / len];
+        if shape.fixed.binary_search(&i).is_ok() {
+            continue;
+        }
+        let p = pts[i];
+        let Some(edge) = edge_offset(ctx, p, normal[i], sides) else {
+            continue;
+        };
+        let q = nearest(&old, p, i * (old.len() - 1) / (n - 1));
+        let here = (q[0] - p[0]) * normal[i][0] + (q[1] - p[1]) * normal[i][1];
+        step[i] = (edge - here).clamp(-MAX_STEP, MAX_STEP);
+    }
+    // Neighbors share a move; pins stay put.
+    let radius = (2.5 * STEP_SIGMA).ceil() as isize;
+    let kernel: Vec<f32> = (-radius..=radius)
+        .map(|d| (-(d * d) as f32 / (2.0 * STEP_SIGMA * STEP_SIGMA)).exp())
+        .collect();
+    let norm: f32 = kernel.iter().sum();
+    // Moves fade out toward each pin.
+    let taper = |i: usize| -> f32 {
+        let d = shape
+            .fixed
+            .iter()
+            .map(|&f| {
+                let d = i.abs_diff(f.min(n - 1));
+                if periodic { d.min(n - d) } else { d }
+            })
+            .min()
+            .unwrap_or(usize::MAX);
+        (d as f32 / PIN_TAPER).min(1.0)
+    };
+    let smooth: Vec<f32> = (0..n)
+        .map(|i| {
+            let s: f32 = kernel
+                .iter()
+                .enumerate()
+                .map(|(k, &w)| {
+                    let j = i as isize + k as isize - radius;
+                    let j = if periodic {
+                        j.rem_euclid(n as isize)
+                    } else {
+                        j.clamp(0, n as isize - 1)
+                    };
+                    w * step[j as usize]
+                })
+                .sum();
+            s / norm * damp * taper(i)
+        })
+        .collect();
+    if smooth.iter().all(|s| s.abs() < 0.02) {
+        return None;
+    }
+    let points: Vec<P> = (0..n)
+        .map(|i| {
+            [
+                pts[i][0] + normal[i][0] * smooth[i],
+                pts[i][1] + normal[i][1] * smooth[i],
+            ]
+        })
+        .collect();
+    let curve = fit(&points, &shape.fixed, ctx.fit_tol);
+    let new = flatten(&curve);
+    let (before, after) = scores(ctx, &old, &new, sides, closed);
+    let grown = curve.segs.len() as f64 - shape.curve.segs.len() as f64;
+    (after + SEG_COST * grown < before * (1.0 - 1e-4)).then_some((points, curve))
+}
+
+/// Offset (px, along `nrm`) of the source edge between the two sides near `p`: across a
+/// box-filtered step from 0 to 1 the coverage integral over `[-REACH, REACH]` is
+/// `REACH - edge`. Pixels of third regions read as the nearer side. `None` for faint edges and
+/// windows the edge does not cross cleanly.
+fn edge_offset(ctx: &Ctx, p: P, nrm: P, [left, right]: [u32; 2]) -> Option<f32> {
+    let (ca, cb) = ((ctx.paint)(left, p), (ctx.paint)(right, p));
+    let axis = [cb[0] - ca[0], cb[1] - ca[1], cb[2] - ca[2]];
+    let len2 = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2];
+    if len2 < MIN_CONTRAST * MIN_CONTRAST {
+        return None;
+    }
+    let (w, h) = (ctx.source.width as i64, ctx.source.height as i64);
+    let field = |x: i64, y: i64| -> f32 {
+        let (x, y) = (x.clamp(0, w - 1), y.clamp(0, h - 1));
+        let c = ctx.source.rgb[(y * w + x) as usize];
+        let d = [
+            c[0] as f32 - ca[0],
+            c[1] as f32 - ca[1],
+            c[2] as f32 - ca[2],
+        ];
+        let t = ((d[0] * axis[0] + d[1] * axis[1] + d[2] * axis[2]) / len2).clamp(0.0, 1.0);
+        let id = ctx.seg.at(x, y);
+        if id == left || id == right {
+            t
+        } else {
+            t.round()
+        }
+    };
+    let sample = |x: f32, y: f32| {
+        let (fx, fy) = (x - 0.5, y - 0.5);
+        let (x0, y0) = (fx.floor(), fy.floor());
+        let (tx, ty) = (fx - x0, fy - y0);
+        let (x0, y0) = (x0 as i64, y0 as i64);
+        let top = field(x0, y0) * (1.0 - tx) + field(x0 + 1, y0) * tx;
+        let bottom = field(x0, y0 + 1) * (1.0 - tx) + field(x0 + 1, y0 + 1) * tx;
+        top * (1.0 - ty) + bottom * ty
+    };
+    const STEPS: i32 = 8;
+    let ds = 2.0 * REACH / STEPS as f32;
+    let mut integral = 0.0;
+    for k in 0..=STEPS {
+        let s = -REACH + k as f32 * ds;
+        let v = sample(p[0] + nrm[0] * s, p[1] + nrm[1] * s);
+        integral += if k == 0 || k == STEPS {
+            0.5 * v * ds
+        } else {
+            v * ds
+        };
+    }
+    let edge = REACH - integral;
+    (edge.abs() < 1.2).then_some(edge)
+}
+
+/// Point of `poly` nearest `p`, searched around segment `hint`.
+fn nearest(poly: &[P], p: P, hint: usize) -> P {
+    let on = |k: usize| {
+        let (a, b) = (poly[k], poly[k + 1]);
+        let d = [b[0] - a[0], b[1] - a[1]];
+        let l2 = d[0] * d[0] + d[1] * d[1];
+        let t = if l2 > 0.0 {
+            (((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / l2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let q = [a[0] + d[0] * t, a[1] + d[1] * t];
+        ((q[0] - p[0]).hypot(q[1] - p[1]), q)
+    };
+    let closest = |r: std::ops::Range<usize>| {
+        r.map(on)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .unwrap_or((f32::INFINITY, poly[0]))
+    };
+    const SPAN: usize = 24;
+    let last = poly.len().saturating_sub(1);
+    let mut best = closest(hint.saturating_sub(SPAN)..(hint + SPAN).min(last));
+    // A hint off the curve (sharply uneven spacing) falls back to a full scan.
+    if best.0 > 2.0 {
+        best = closest(0..last);
+    }
+    best.1
+}
+
+/// Squared render error near a chain with the old and the new curve. Pixels within `STRIP` of
+/// the old curve on either side (clear of junctions) are rendered as the right side's
+/// coverage over the left side's paint; a ribbon along the curve stands in for the right fill.
+fn scores(ctx: &Ctx, old: &[P], new: &[P], [left, right]: [u32; 2], closed: bool) -> (f64, f64) {
+    let (iw, ih) = (ctx.source.width as i64, ctx.source.height as i64);
+    // Scored pixels, stamped along the old curve, in raster order.
+    let mut keys: Vec<(i64, i64)> = Vec::new();
+    let r = STRIP;
+    for k in 0..old.len() {
+        let (a, b) = (old[k], old[(k + 1).min(old.len() - 1)]);
+        let steps = ((b[0] - a[0]).hypot(b[1] - a[1]) * 2.0).ceil().max(1.0) as usize;
+        for j in 0..steps {
+            let t = j as f32 / steps as f32;
+            let c = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+            for y in ((c[1] - r).floor() as i64).max(0)..((c[1] + r).ceil() as i64).min(ih) {
+                for x in ((c[0] - r).floor() as i64).max(0)..((c[0] + r).ceil() as i64).min(iw) {
+                    let (dx, dy) = (x as f32 + 0.5 - c[0], y as f32 + 0.5 - c[1]);
+                    if dx * dx + dy * dy <= r * r {
+                        keys.push((y, x));
+                    }
+                }
+            }
+        }
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    let ends = [old[0], old[old.len() - 1]];
+    let clear = |x: f32, y: f32| {
+        closed
+            || ends
+                .iter()
+                .all(|e| (e[0] - x).hypot(e[1] - y) > END_CLEARANCE)
+    };
+    let mut pixels = Vec::with_capacity(keys.len());
+    // (left paint, right paint, source) per scored pixel.
+    let mut colors: Vec<([f32; 3], [f32; 3], [f32; 3])> = Vec::with_capacity(keys.len());
+    for (y, x) in keys {
+        let i = (y * iw + x) as usize;
+        let id = ctx.seg.region[i];
+        let c = [x as f32 + 0.5, y as f32 + 0.5];
+        if (id != left && id != right) || !ctx.source.opaque[i] || !clear(c[0], c[1]) {
+            continue;
+        }
+        pixels.push((y, x));
+        colors.push((
+            (ctx.paint)(left, c),
+            (ctx.paint)(right, c),
+            ctx.source.rgb[i].map(f32::from),
+        ));
+    }
+    let error = |poly: &[P]| -> f64 {
+        let cov = coverage_at(&ribbon(poly), &pixels);
+        cov.iter()
+            .zip(&colors)
+            .map(|(&f, &(a, b, s))| {
+                (0..3)
+                    .map(|c| ((f * b[c] + (1.0 - f) * a[c] - s[c]) as f64).powi(2))
+                    .sum::<f64>()
+            })
+            .sum()
+    };
+    (error(old), error(new))
+}
+
+/// A band of width `RIBBON` along the right-hand side of `poly`, as one closed outline.
+fn ribbon(poly: &[P]) -> Vec<P> {
+    let n = poly.len();
+    let mut out = poly.to_vec();
+    for i in (0..n).rev() {
+        let (a, b) = (poly[i.saturating_sub(1)], poly[(i + 1).min(n - 1)]);
+        let t = [b[0] - a[0], b[1] - a[1]];
+        let len = t[0].hypot(t[1]).max(1e-6);
+        out.push([
+            poly[i][0] - t[1] / len * RIBBON,
+            poly[i][1] + t[0] / len * RIBBON,
+        ]);
+    }
+    out
+}
+
+/// One item flattened for compositing: its outline edges, paint and pixel bounds.
+struct Flat {
+    paint: Paint,
+    edges: Vec<(P, P)>,
+    evenodd: bool,
+    bbox: [i64; 4],
+}
+
+fn flat_item(item: &Item, paint: Paint) -> Flat {
+    let mut edges = Vec::new();
+    let mut add = |poly: &[P]| {
+        for k in 0..poly.len() {
+            edges.push((poly[k], poly[(k + 1) % poly.len()]));
+        }
+    };
+    match item.stroke {
+        None => {
+            for c in &item.subpaths {
+                add(&flatten(c));
+            }
+        }
+        Some(width) => {
+            // Each stroke piece as a quad and each joint as an octagon, all wound alike so
+            // overlaps union under the nonzero rule.
+            let r = 0.5 * width;
+            for c in &item.subpaths {
+                let poly = flatten(c);
+                for pair in poly.windows(2) {
+                    let (a, b) = (pair[0], pair[1]);
+                    let t = [b[0] - a[0], b[1] - a[1]];
+                    let len = t[0].hypot(t[1]);
+                    if len < 1e-6 {
+                        continue;
+                    }
+                    let nv = [-t[1] / len * r, t[0] / len * r];
+                    add(&[
+                        [a[0] + nv[0], a[1] + nv[1]],
+                        [b[0] + nv[0], b[1] + nv[1]],
+                        [b[0] - nv[0], b[1] - nv[1]],
+                        [a[0] - nv[0], a[1] - nv[1]],
+                    ]);
+                }
+                for &p in &poly {
+                    let disc: Vec<P> = (0..8)
+                        .map(|k| {
+                            let ang = -(k as f32) * std::f32::consts::FRAC_PI_4;
+                            [p[0] + r * ang.cos(), p[1] + r * ang.sin()]
+                        })
+                        .collect();
+                    add(&disc);
+                }
+            }
+        }
+    }
+    let mut bbox = [i64::MAX, i64::MAX, i64::MIN, i64::MIN];
+    for &(a, _) in &edges {
+        bbox[0] = bbox[0].min(a[0].floor() as i64);
+        bbox[1] = bbox[1].min(a[1].floor() as i64);
+        bbox[2] = bbox[2].max(a[0].ceil() as i64 + 1);
+        bbox[3] = bbox[3].max(a[1].ceil() as i64 + 1);
+    }
+    Flat {
+        paint,
+        edges,
+        evenodd: item.evenodd,
+        bbox,
+    }
+}
+
+/// Unknown colors: each distinct solid color, then each gradient's stops.
+struct Slots {
+    solids: Vec<[u8; 3]>,
+    /// First slot of each gradient.
+    base: Vec<usize>,
+    count: usize,
+}
+
+impl Slots {
+    fn solid(&self, c: [u8; 3]) -> usize {
+        self.solids
+            .iter()
+            .position(|&s| s == c)
+            .expect("collected solid")
+    }
+
+    /// Slots and weights of a paint at a pixel center.
+    fn basis(&self, scene: &Scene, paint: Paint, p: P) -> [(usize, f32); 2] {
+        match paint {
+            Paint::Solid(c) => [(self.solid(c), 1.0), (usize::MAX, 0.0)],
+            Paint::Gradient(k) => {
+                let g = &scene.gradients[k];
+                let (s, b) = (&g.stops, self.base[k]);
+                let t = g.geometry.t(p);
+                if t <= s[0].offset {
+                    return [(b, 1.0), (usize::MAX, 0.0)];
+                }
+                for j in 0..s.len() - 1 {
+                    if t <= s[j + 1].offset {
+                        let span = s[j + 1].offset - s[j].offset;
+                        let f = if span > 0.0 {
+                            (t - s[j].offset) / span
+                        } else {
+                            1.0
+                        };
+                        return [(b + j, 1.0 - f), (b + j + 1, f)];
+                    }
+                }
+                [(b + s.len() - 1, 1.0), (usize::MAX, 0.0)]
+            }
+        }
+    }
+}
+
+/// Normal equations of one band: `A` (slots²), `b` (slots × rgb) and the summed squared target.
+struct Normal {
+    a: Vec<f64>,
+    b: Vec<[f64; 3]>,
+    tt: f64,
+}
+
+/// Refits every solid color and gradient stop of `scene` to `source` by least squares over the
+/// anti-aliased, paint-ordered render. Keeps the old colors unless the fit lowers the error.
+pub fn recolor(scene: &mut Scene, source: &Raster) {
+    let mut solids: Vec<[u8; 3]> = Vec::new();
+    let paints = scene
+        .background
+        .iter()
+        .chain(scene.layers.iter().map(|l| &l.paint));
+    for &p in paints {
+        if let Paint::Solid(c) = p
+            && !solids.contains(&c)
+        {
+            solids.push(c);
+        }
+    }
+    let mut base = Vec::new();
+    let mut count = solids.len();
+    for g in &scene.gradients {
+        base.push(count);
+        count += g.stops.len();
+    }
+    let slots = Slots {
+        solids,
+        base,
+        count,
+    };
+    let flats: Vec<Flat> = scene
+        .layers
+        .iter()
+        .flat_map(|l| l.items.iter().map(move |it| (it, l.paint)))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|(it, p)| flat_item(it, p))
+        .collect();
+    let h = source.height;
+    let band = (h.div_ceil(32)).max(16);
+    let parts: Vec<Normal> = par::map_range(h.div_ceil(band), |k| {
+        normal_band(
+            scene,
+            &slots,
+            &flats,
+            source,
+            k * band,
+            ((k + 1) * band).min(h),
+        )
+    });
+    let m = slots.count;
+    let mut a = vec![0f64; m * m];
+    let mut b = vec![[0f64; 3]; m];
+    let mut tt = 0.0;
+    for part in parts {
+        for (x, y) in a.iter_mut().zip(&part.a) {
+            *x += y;
+        }
+        for (x, y) in b.iter_mut().zip(&part.b) {
+            for c in 0..3 {
+                x[c] += y[c];
+            }
+        }
+        tt += part.tt;
+    }
+    // Current colors, then the ridge-regularized solve pulled toward them.
+    let mut old = vec![[0f64; 3]; m];
+    for (i, c) in slots.solids.iter().enumerate() {
+        old[i] = c.map(f64::from);
+    }
+    for (k, g) in scene.gradients.iter().enumerate() {
+        for (j, s) in g.stops.iter().enumerate() {
+            old[slots.base[k] + j] = s.color.map(f64::from);
+        }
+    }
+    let Some(new) = solve(&a, &b, &old, m) else {
+        return;
+    };
+    let new: Vec<[f64; 3]> = new
+        .iter()
+        .map(|c| c.map(|v| v.round().clamp(0.0, 255.0)))
+        .collect();
+    let sse = |c: &[[f64; 3]]| {
+        let mut e = tt;
+        for ch in 0..3 {
+            for i in 0..m {
+                e -= 2.0 * b[i][ch] * c[i][ch];
+                for j in 0..m {
+                    e += c[i][ch] * a[i * m + j] * c[j][ch];
+                }
+            }
+        }
+        e
+    };
+    if sse(&new) >= sse(&old) {
+        return;
+    }
+    let solid = |c: [u8; 3]| new[slots.solid(c)].map(|v| v as u8);
+    if let Some(Paint::Solid(c)) = &mut scene.background {
+        *c = solid(*c);
+    }
+    for l in &mut scene.layers {
+        if let Paint::Solid(c) = &mut l.paint {
+            *c = solid(*c);
+        }
+    }
+    for (k, g) in scene.gradients.iter_mut().enumerate() {
+        for (j, s) in g.stops.iter_mut().enumerate() {
+            s.color = new[slots.base[k] + j].map(|v| v as f32);
+        }
+    }
+}
+
+/// Composites rows `y0..y1` in paint order and accumulates their normal equations.
+fn normal_band(
+    scene: &Scene,
+    slots: &Slots,
+    flats: &[Flat],
+    source: &Raster,
+    y0: usize,
+    y1: usize,
+) -> Normal {
+    let w = source.width;
+    let rows = y1 - y0;
+    let mut ids = vec![[usize::MAX; MAX_LAYERS]; w * rows];
+    let mut wts = vec![[0f32; MAX_LAYERS]; w * rows];
+    let center = |x: usize, y: usize| [x as f32 + 0.5, y as f32 + 0.5];
+    let mut paint = |k: usize, cov: f32, basis: [(usize, f32); 2]| {
+        let (id, wt) = (&mut ids[k], &mut wts[k]);
+        if cov >= 1.0 {
+            *id = [usize::MAX; MAX_LAYERS];
+            *wt = [0.0; MAX_LAYERS];
+        } else {
+            for v in wt.iter_mut() {
+                *v *= 1.0 - cov;
+            }
+        }
+        for (s, f) in basis {
+            if s == usize::MAX || f <= 0.0 {
+                continue;
+            }
+            let add = cov * f;
+            if let Some(j) = id.iter().position(|&e| e == s) {
+                wt[j] += add;
+            } else {
+                let j = (0..MAX_LAYERS)
+                    .min_by(|&a, &b| {
+                        let key = |j: usize| if id[j] == usize::MAX { -1.0 } else { wt[j] };
+                        key(a).total_cmp(&key(b))
+                    })
+                    .unwrap_or(0);
+                if id[j] == usize::MAX || wt[j] < add {
+                    id[j] = s;
+                    wt[j] = add;
+                }
+            }
+        }
+    };
+    if let Some(bg) = scene.background {
+        for y in 0..rows {
+            for x in 0..w {
+                paint(y * w + x, 1.0, slots.basis(scene, bg, center(x, y0 + y)));
+            }
+        }
+    }
+    for f in flats {
+        let (bx0, by0) = (f.bbox[0].max(0) as usize, f.bbox[1].max(y0 as i64) as usize);
+        let (bx1, by1) = (
+            (f.bbox[2].max(0) as usize).min(w),
+            (f.bbox[3].max(0) as usize).min(y1),
+        );
+        if bx0 >= bx1 || by0 >= by1 {
+            continue;
+        }
+        let (cw, ch) = (bx1 - bx0, by1 - by0);
+        let mut cov = Coverage::new(bx0 as i64, by0 as i64, cw, ch);
+        for &(a, b) in &f.edges {
+            cov.line(a, b);
+        }
+        let cov = cov.finish(f.evenodd);
+        for y in 0..ch {
+            for x in 0..cw {
+                let c = cov[y * cw + x];
+                if c > 1e-4 {
+                    let (px, py) = (bx0 + x, by0 + y);
+                    paint(
+                        (py - y0) * w + px,
+                        c.min(1.0),
+                        slots.basis(scene, f.paint, center(px, py)),
+                    );
+                }
+            }
+        }
+    }
+    let m = slots.count;
+    let mut out = Normal {
+        a: vec![0.0; m * m],
+        b: vec![[0.0; 3]; m],
+        tt: 0.0,
+    };
+    for y in 0..rows {
+        for x in 0..w {
+            let i = (y0 + y) * w + x;
+            if !source.opaque[i] {
+                continue;
+            }
+            let k = y * w + x;
+            let total: f32 = wts[k].iter().sum();
+            // Uncovered paint shows white, as the page renders it.
+            let s = source.rgb[i].map(|v| v as f64 - (1.0 - total as f64).max(0.0) * 255.0);
+            out.tt += s.iter().map(|v| v * v).sum::<f64>();
+            for p in 0..MAX_LAYERS {
+                let (sp, wp) = (ids[k][p], wts[k][p] as f64);
+                if sp == usize::MAX {
+                    continue;
+                }
+                for (bc, &sc) in out.b[sp].iter_mut().zip(&s) {
+                    *bc += wp * sc;
+                }
+                for q in 0..MAX_LAYERS {
+                    if ids[k][q] != usize::MAX {
+                        out.a[sp * m + ids[k][q]] += wp * wts[k][q] as f64;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Solves `(A + λI) x = b + λ x0` per channel by Cholesky; `λ` (one pixel's weight) keeps
+/// unseen slots at their old colors.
+fn solve(a: &[f64], b: &[[f64; 3]], x0: &[[f64; 3]], m: usize) -> Option<Vec<[f64; 3]>> {
+    const LAMBDA: f64 = 1.0;
+    let mut l = vec![0f64; m * m];
+    for i in 0..m {
+        for j in 0..=i {
+            let mut s = a[i * m + j] + if i == j { LAMBDA } else { 0.0 };
+            for k in 0..j {
+                s -= l[i * m + k] * l[j * m + k];
+            }
+            if i == j {
+                if s <= 0.0 {
+                    return None;
+                }
+                l[i * m + i] = s.sqrt();
+            } else {
+                l[i * m + j] = s / l[j * m + j];
+            }
+        }
+    }
+    let mut x = vec![[0f64; 3]; m];
+    for c in 0..3 {
+        let mut y = vec![0f64; m];
+        for i in 0..m {
+            let mut s = b[i][c] + LAMBDA * x0[i][c];
+            for k in 0..i {
+                s -= l[i * m + k] * y[k];
+            }
+            y[i] = s / l[i * m + i];
+        }
+        for i in (0..m).rev() {
+            let mut s = y[i];
+            for k in i + 1..m {
+                s -= l[k * m + i] * x[k][c];
+            }
+            x[i][c] = s / l[i * m + i];
+        }
+    }
+    Some(x)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gradients::{Geometry, Stop};
+    use crate::segment::Region;
+    use crate::svg::Layer;
+
+    fn raster(w: usize, h: usize, f: impl Fn(usize, usize) -> [u8; 3]) -> Raster {
+        Raster {
+            width: w,
+            height: h,
+            rgb: (0..w * h).map(|i| f(i % w, i / w)).collect(),
+            opaque: vec![true; w * h],
+        }
+    }
+
+    fn rect(x0: f32, y0: f32, x1: f32, y1: f32) -> Curve {
+        Curve {
+            start: [x0, y0],
+            segs: vec![
+                Seg::Line([x1, y0]),
+                Seg::Line([x1, y1]),
+                Seg::Line([x0, y1]),
+            ],
+        }
+    }
+
+    fn item(c: Curve) -> Item {
+        Item {
+            subpaths: vec![c],
+            evenodd: false,
+            stroke: None,
+            prim: None,
+        }
+    }
+
+    #[test]
+    fn coverage_is_exact_area() {
+        // A triangle covering half of pixel (1, 1) and all of nothing else.
+        let mut cov = Coverage::new(0, 0, 3, 3);
+        let tri = [[1.0, 1.0], [2.0, 1.0], [2.0, 2.0]];
+        for k in 0..3 {
+            cov.line(tri[k], tri[(k + 1) % 3]);
+        }
+        let c = cov.finish(false);
+        for (i, v) in c.iter().enumerate() {
+            let want = if i == 4 { 0.5 } else { 0.0 };
+            assert!((v - want).abs() < 1e-5, "pixel {i}: {v}");
+        }
+        let sparse = coverage_at(&tri, &[(1, 0), (1, 1), (1, 2)]);
+        assert!((sparse[1] - 0.5).abs() < 1e-5 && sparse[0].abs() < 1e-5 && sparse[2].abs() < 1e-5);
+    }
+
+    #[test]
+    fn color_solve_reduces_error_and_recovers_paints() {
+        // A flat square and a horizontal gradient band on a gray page, all painted wrong.
+        let (w, h) = (48, 40);
+        let ramp = Gradient {
+            geometry: Geometry::Linear {
+                from: [0.0, 0.0],
+                to: [48.0, 0.0],
+            },
+            stops: vec![
+                Stop {
+                    offset: 0.0,
+                    color: [20.0, 40.0, 200.0],
+                },
+                Stop {
+                    offset: 1.0,
+                    color: [220.0, 180.0, 20.0],
+                },
+            ],
+        };
+        let src = raster(w, h, |x, y| {
+            let p = [x as f32 + 0.5, y as f32 + 0.5];
+            if (8..24).contains(&x) && (4..20).contains(&y) {
+                [40, 90, 160]
+            } else if y >= 28 {
+                crate::gradients::rgb8(ramp.color_at(p))
+            } else {
+                [200, 200, 200]
+            }
+        });
+        let mut wrong = ramp.clone();
+        wrong.stops[0].color = [60.0, 60.0, 160.0];
+        wrong.stops[1].color = [180.0, 200.0, 60.0];
+        let mut scene = Scene {
+            width: w as u32,
+            height: h as u32,
+            scale: 1.0,
+            background: Some(Paint::Solid([230, 230, 230])),
+            layers: vec![
+                Layer {
+                    paint: Paint::Solid([60, 60, 60]),
+                    items: vec![item(rect(8.0, 4.0, 24.0, 20.0))],
+                },
+                Layer {
+                    paint: Paint::Gradient(0),
+                    items: vec![item(rect(0.0, 28.0, 48.0, 40.0))],
+                },
+            ],
+            gradients: vec![wrong],
+        };
+        recolor(&mut scene, &src);
+        assert_eq!(scene.background, Some(Paint::Solid([200, 200, 200])));
+        assert_eq!(scene.layers[0].paint, Paint::Solid([40, 90, 160]));
+        for (got, want) in scene.gradients[0].stops.iter().zip(&ramp.stops) {
+            for c in 0..3 {
+                assert!(
+                    (got.color[c] - want.color[c]).abs() <= 2.0,
+                    "{got:?} vs {want:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_palette_stays_locked() {
+        // A soft gray disc whose best paint is not in the palette.
+        let (w, h) = (64u32, 64u32);
+        let mut rgba = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let d = ((x as f32 - 31.5).powi(2) + (y as f32 - 31.5).powi(2)).sqrt();
+                let t = (20.0 - d).clamp(0.0, 1.0);
+                let v = (255.0 - t * 135.0).round() as u8;
+                rgba.extend([v, v, v, 255]);
+            }
+        }
+        let image = crate::Image::new(w, h, rgba).expect("image");
+        let palette = vec![[255, 255, 255], [100, 100, 100]];
+        let out = crate::trace(
+            &image,
+            &crate::Options {
+                detail: Some(crate::Detail::Ultra),
+                colors: Some(crate::Colors::Fixed(palette)),
+                ..crate::Options::default()
+            },
+        );
+        let fills: Vec<&str> = out
+            .svg
+            .match_indices("fill=\"#")
+            .map(|(i, _)| &out.svg[i + 7..i + 13])
+            .collect();
+        assert!(!fills.is_empty());
+        assert!(
+            fills.iter().all(|&f| f == "ffffff" || f == "646464"),
+            "{fills:?}"
+        );
+    }
+
+    /// A vertical edge between dark (left) and light (right) at `edge` px, box-filtered.
+    fn edge_scene(edge: f32) -> (Raster, Segmentation) {
+        let (w, h) = (24, 32);
+        let dark = [20.0, 30.0, 40.0];
+        let light = [230.0, 220.0, 200.0];
+        let src = raster(w, h, |x, _| {
+            let t = (x as f32 + 1.0 - edge).clamp(0.0, 1.0);
+            [0, 1, 2].map(|c| (dark[c] + (light[c] - dark[c]) * t).round() as u8)
+        });
+        let region: Vec<u32> = (0..w * h)
+            .map(|i| u32::from((i % w) as f32 + 0.5 >= edge))
+            .collect();
+        let regions = (0..2)
+            .map(|r| Region {
+                label: r as u16,
+                area: region.iter().filter(|&&id| id == r).count() as u32,
+                touches_border: true,
+                bbox: [0, 0, w as u32 - 1, h as u32 - 1],
+            })
+            .collect();
+        let seg = Segmentation {
+            width: w,
+            height: h,
+            region,
+            regions,
+        };
+        (src, seg)
+    }
+
+    #[test]
+    fn nudge_is_error_gated() {
+        let palette: [[u8; 3]; 2] = [[20, 30, 40], [230, 220, 200]];
+        // Walking down at x = 10, the right-hand normal points to -x: the dark region 0.
+        let points: Vec<P> = (0..=32).map(|y| [10.0, y as f32]).collect();
+        let fixed = vec![0, 32];
+        let shape = Shape {
+            curve: fit(&points, &fixed, 0.2),
+            points,
+            fixed,
+            prim: None,
+        };
+        let sides = [1, 0];
+        let mut moved = 0;
+        for edge in [10.0, 10.2, 10.45, 9.7] {
+            let (src, seg) = edge_scene(edge);
+            let paint = |r: u32, _: P| palette[r as usize].map(f32::from);
+            let ctx = Ctx {
+                seg: &seg,
+                source: &src,
+                paint: &paint,
+                fit_tol: 0.2,
+            };
+            match propose(&shape, sides, false, &ctx, 1.0) {
+                None => assert!((edge - 10.0).abs() < 0.25, "edge {edge} left unmoved"),
+                Some((pts, curve)) => {
+                    moved += 1;
+                    let (before, after) =
+                        scores(&ctx, &flatten(&shape.curve), &flatten(&curve), sides, false);
+                    assert!(after < before, "edge {edge}: {after} >= {before}");
+                    // Mid-chain points head toward the true edge.
+                    let x = pts[16][0];
+                    assert!(
+                        (x - edge).abs() < (10.0 - edge).abs(),
+                        "edge {edge}: moved to {x}"
+                    );
+                }
+            }
+        }
+        assert!(moved >= 2);
+    }
+}

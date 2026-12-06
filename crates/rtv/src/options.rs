@@ -74,7 +74,8 @@ pub struct Options {
     pub smooth: Option<f32>,
     pub background: Background,
     pub layout: Layout,
-    /// Solid fills only: line art keeps filled ink instead of centerline strokes.
+    /// Solid fills only: no gradients, and line art keeps filled ink instead of centerline
+    /// strokes.
     pub flat: bool,
     pub trim: bool,
     pub max_paths: Option<usize>,
@@ -188,6 +189,10 @@ pub(crate) struct Params {
     pub max_stroke: f32,
     pub tuck: f32,
     pub seam: Seam,
+    /// Fit linear and radial gradient fills (shaded and photo, unless `flat`).
+    pub gradients: bool,
+    /// Shared-edge raster polish of fill colors and chain geometry (ultra detail).
+    pub polish: bool,
 }
 
 impl Params {
@@ -201,13 +206,15 @@ impl Params {
                 Preset::Lineart => (6, 0.05, 8.0, 0.006, 0.4, 0.5, 0.5, false),
                 Preset::Cel | Preset::Auto => (24, 0.025, 10.0, 0.008, 0.4, 0.5, 0.55, false),
                 Preset::Shaded => (48, 0.018, 16.0, 0.010, 0.5, 0.65, 0.5, false),
-                Preset::Photo => (64, 0.015, 24.0, 0.014, 0.5, 0.8, 0.45, true),
+                Preset::Photo => (80, 0.015, 24.0, 0.014, 0.5, 0.8, 0.45, true),
             };
-        // Flat-paint presets merge near-duplicate neighbors; gradient presets keep their bands.
+        // Flat-paint presets merge near-duplicate neighbors; gradient presets keep their bands,
+        // and photos keep fine low-contrast detail that gradients then smooth.
         let (dup_contrast, energy_s) = match preset {
             Preset::Icon | Preset::Lineart => (0.05, 1.0),
             Preset::Cel | Preset::Auto => (0.045, 1.0),
-            Preset::Shaded | Preset::Photo => (0.0, 0.3),
+            Preset::Shaded => (0.0, 0.3),
+            Preset::Photo => (0.0, 0.04),
         };
         let (bridge_area, absorb_energy) = match detail {
             Detail::Low => (48, 1.6),
@@ -258,6 +265,8 @@ impl Params {
             max_stroke: 12.0,
             tuck: 0.8,
             seam: options.seam,
+            gradients: matches!(preset, Preset::Shaded | Preset::Photo) && !options.flat,
+            polish: detail == Detail::Ultra,
         }
     }
 }
