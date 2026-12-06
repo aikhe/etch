@@ -16,9 +16,11 @@ Every boundary between two regions is found once on the pixel-corner lattice, sh
 | Regions | `segment.rs` | Red-black (checkerboard) ICM on a contrast-sensitive Potts MRF, 4-connected union-find components, then a refine pass: anti-alias crumbs and bridges between two colors split pixel by pixel to the nearer side, near-duplicate colors merge, faint stipple and micro-holes absorb by area × contrast²; speck absorption under a region budget; unused palette entries are dropped |
 | Mesh | `mesh.rs` | Crack graph on the `(W+1)×(H+1)` lattice; junctions (degree ≥ 3, image corners) split it into chains stored once as `left < right`; each region gets an outer loop and hole loops of `(chain, reversed)` refs |
 | Curves | `curves.rs` | Per chain: coverage-sum subpixel placement (iso-crossing fallback), two-scale corner detection with non-maximum suppression, twicing Gaussian fairing, greedy G1 cubic fitting with data-tangent joints (max and RMS error bounds), near-straight cubics collapsed to lines |
+| Gradients | `gradients.rs` | Shaded and photo presets: neighbors whose shared border is soft in the source link up when one gradient fits their union. Each linked group settles on a robust core that merges into one gradient region; failing that, it splits at the weakest link of its maximum spanning tree. Then single regions with smooth shading upgrade. Each fit ranks a linear axis (principal direction of the color slope) and elliptical and circular radial centers (luma extremes, and the meeting point of the slope lines) by 2-stop fits, then solves 2–4 piecewise-linear stops exactly by least squares over binned moments. All comparisons are against the source's own noise floor |
 | Primitives | `primitives.rs` | Closed chains within 0.45 px of a circle, axis-aligned ellipse, or (rounded) rectangle, found from polygon moments, snap to it and emit `<circle>`, `<ellipse>`, `<rect rx>` |
 | Strokes | `strokes.rs` | Line art only: exact Felzenszwalb–Huttenlocher distance transform, Zhang–Suen thinning, junction-split centerlines recentered on their cross-sections, width from the cross-section plus anti-aliased rim coverage, emitted as round-capped `stroke` paths in place of the region's fill |
-| SVG | `svg.rs` | Nesting tree, paint order, seam tuck (consecutive hidden chains refit as one offset run of the drawn curve), primitives, ink strokes, `<g id="color-rrggbb">` grouping, `--trim`, compact relative path data computed from rounded absolutes so shared edges serialize identically |
+| Polish | `polish.rs` | `ultra` only, against the unfiltered source. Chain points move along their normals toward the edge given by the source's coverage integral. Moves are smoothed and tapered to pinned junctions and corners, then refit. A move is kept only when a local exact-coverage render of the two sides beats the old curve by more than the segments it adds. Three damped passes run in parallel across chains. Then the finished scene is rasterized with exact area coverage and composited in paint order, and every solid color and gradient stop is refit by least squares. A fixed `--colors` palette is never changed |
+| SVG | `svg.rs` | Nesting tree, paint order, gradient backdrop and `<linearGradient>`/`<radialGradient>` defs (gradient-filled paths are ungrouped, in paint order), seam tuck (consecutive hidden chains refit as one offset run of the drawn curve), primitives, ink strokes, `<g id="color-rrggbb">` grouping, `--trim`, compact relative path data computed from rounded absolutes so shared edges serialize identically |
 
 ### Layouts
 
@@ -46,10 +48,14 @@ cargo build --release -p rtv-cli
 | `-s, --smooth` | Curve smoothing `0..=1` |
 | `--bg` | `fill` (backdrop rect, default), `remove` (transparent), `keep` (trace as shapes) |
 | `--layout` | `stacked` (default) or `cutouts` |
-| `--flat` | Solid fills only: no centerline strokes for line art |
+| `--flat` | Solid fills only: no gradients, and no centerline strokes for line art |
 | `--trim` | Crop the viewBox to the exact bounds of the drawn shapes |
 | `--max-paths` | Region budget; small regions merge until it fits |
 | `-t, --timings` | Per-stage timings and stats on stderr |
+
+### Gradients
+
+Gradient geometry is written in `userSpaceOnUse` coordinates. Linear gradients use `x1 y1 x2 y2`. Radial gradients use a unit circle mapped through `gradientTransform`, so they can be elliptical and rotated. Stops are sorted with offsets in `0..1` at 4 decimals. `objectBoundingBox` units are not used: resvg resolves them against a path's control-point bounds while browsers use its tight bounds, so the same gradient would render differently.
 
 ### Line art strokes
 
