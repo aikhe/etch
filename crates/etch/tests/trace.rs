@@ -2,8 +2,8 @@
 
 use std::io::Cursor;
 
+use etch::{Background, Colors, Detail, Image, Layout, Options, Preset, Sizing, trace};
 use image::{ImageFormat, Rgba, RgbaImage};
-use rtv::{Background, Colors, Detail, Image, Layout, Options, Preset, Sizing, trace};
 
 /// Encodes and decodes through PNG so the test exercises real file bytes.
 fn png_round_trip(img: &RgbaImage) -> Image {

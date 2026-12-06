@@ -1,12 +1,12 @@
-//! rtv: a pure-Rust raster-to-vector engine built on a planar shared-edge mesh.
+//! Etch: a pure-Rust raster-to-vector engine built on a planar shared-edge mesh.
 //!
 //! Pipeline: analyze → (resample, denoise) → de-blend anti-aliasing → Wu + Lloyd palette →
 //! Potts MRF labeling → connected regions → crack-lattice mesh of shared chains → per-chain
 //! subpixel placement, smoothing and cubic fitting → stacked or cutout SVG.
 //!
 //! ```no_run
-//! let image = rtv::Image::new(2, 1, vec![0, 0, 0, 255, 255, 255, 255, 255]).unwrap();
-//! let out = rtv::trace(&image, &rtv::Options::default());
+//! let image = etch::Image::new(2, 1, vec![0, 0, 0, 255, 255, 255, 255, 255]).unwrap();
+//! let out = etch::trace(&image, &etch::Options::default());
 //! println!("{}", out.svg);
 //! ```
 

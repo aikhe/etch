@@ -4,13 +4,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
+use etch::{Background, Colors, Detail, Image, Layout, Options, Preset, Seam, Sizing};
 use image::{DynamicImage, ImageDecoder, ImageReader, metadata::Orientation};
 use rayon::prelude::*;
-use rtv::{Background, Colors, Detail, Image, Layout, Options, Preset, Seam, Sizing};
 
 /// Trace raster images into SVG. Several inputs are traced in parallel.
 #[derive(Parser, Debug)]
-#[command(name = "rtv", version)]
+#[command(name = "etch", version)]
 struct Cli {
     #[arg(required = true)]
     inputs: Vec<PathBuf>,
@@ -175,7 +175,7 @@ fn main() -> Result<()> {
                 let started = Instant::now();
                 let image = load(input)?;
                 let decoded = started.elapsed();
-                let out = rtv::trace(&image, &options);
+                let out = etch::trace(&image, &options);
                 match &target {
                     Target::Stdout => std::io::stdout().lock().write_all(out.svg.as_bytes())?,
                     Target::File(p) => std::fs::write(p, &out.svg).with_context(|| format!("writing {}", p.display()))?,
@@ -293,7 +293,7 @@ mod tests {
         assert_eq!((img.width(), img.height()), (16, 32));
 
         // After 90 deg CW rotation, the dark right half becomes the bottom half (y >= 16).
-        let out = rtv::trace(
+        let out = etch::trace(
             &img,
             &Options {
                 preset: Preset::Icon,
@@ -313,19 +313,19 @@ mod tests {
     #[test]
     fn cli_sizing_and_precision_validation() {
         let cli =
-            Cli::try_parse_from(["rtv", "--scale", "2.5", "--precision", "1", "a.png"]).unwrap();
+            Cli::try_parse_from(["etch", "--scale", "2.5", "--precision", "1", "a.png"]).unwrap();
         assert_eq!(cli.scale, Some(2.5));
         assert_eq!(cli.width, None);
         assert_eq!(cli.precision, 1);
 
-        let cli = Cli::try_parse_from(["rtv", "--width", "512", "a.png"]).unwrap();
+        let cli = Cli::try_parse_from(["etch", "--width", "512", "a.png"]).unwrap();
         assert_eq!(cli.scale, None);
         assert_eq!(cli.width, Some(512.0));
         assert_eq!(cli.precision, 2);
 
-        assert!(Cli::try_parse_from(["rtv", "--scale", "2", "--width", "512", "a.png"]).is_err());
-        assert!(Cli::try_parse_from(["rtv", "--scale", "0", "a.png"]).is_err());
-        assert!(Cli::try_parse_from(["rtv", "--width", "-10", "a.png"]).is_err());
-        assert!(Cli::try_parse_from(["rtv", "--precision", "5", "a.png"]).is_err());
+        assert!(Cli::try_parse_from(["etch", "--scale", "2", "--width", "512", "a.png"]).is_err());
+        assert!(Cli::try_parse_from(["etch", "--scale", "0", "a.png"]).is_err());
+        assert!(Cli::try_parse_from(["etch", "--width", "-10", "a.png"]).is_err());
+        assert!(Cli::try_parse_from(["etch", "--precision", "5", "a.png"]).is_err());
     }
 }

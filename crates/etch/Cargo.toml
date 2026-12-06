@@ -1,5 +1,5 @@
 [package]
-name = "rtv"
+name = "etch"
 description = "Planar shared-edge raster-to-vector engine"
 version.workspace = true
 edition.workspace = true

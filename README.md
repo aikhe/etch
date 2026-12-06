@@ -1,6 +1,6 @@
-# rtv
+# Etch
 
-Pure-Rust raster-to-vector engine built on a planar shared-edge mesh: the `rtv` library and CLI.
+Pure-Rust raster-to-vector engine built on a planar shared-edge mesh: the `etch` library and CLI.
 
 The library has zero required dependencies. `rayon` is optional behind the default `parallel` feature.
 
@@ -33,13 +33,13 @@ Every boundary between two regions is found once on the pixel-corner lattice, sh
 Accepts PNG, JPEG, WebP, BMP, GIF, and TIFF inputs and honors EXIF orientation automatically.
 
 ```powershell
-cargo build --release -p rtv-cli
-.\target\release\rtv.exe input.png                      # writes input.svg
-.\target\release\rtv.exe -p cel -d ultra -o out.svg input.png
-.\target\release\rtv.exe --layout cutouts --trim -o cutout.svg input.png
-.\target\release\rtv.exe --width 512 --precision 1 -o web.svg input.webp
-.\target\release\rtv.exe -c "#111827,#3b82f6,#fff" -o palette.svg input.png
-.\target\release\rtv.exe a.png b.png c.png -o out\     # traced in parallel
+cargo build --release -p etch-cli
+.\target\release\etch.exe input.png                      # writes input.svg
+.\target\release\etch.exe -p cel -d ultra -o out.svg input.png
+.\target\release\etch.exe --layout cutouts --trim -o cutout.svg input.png
+.\target\release\etch.exe --width 512 --precision 1 -o web.svg input.webp
+.\target\release\etch.exe -c "#111827,#3b82f6,#fff" -o palette.svg input.png
+.\target\release\etch.exe a.png b.png c.png -o out\     # traced in parallel
 ```
 
 | Flag | Meaning |

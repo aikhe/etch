@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/rtv", "crates/rtv-cli"]
+members = ["crates/etch", "crates/etch-cli"]
 
 [workspace.package]
 version = "0.1.0"
