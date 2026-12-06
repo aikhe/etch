@@ -54,23 +54,38 @@ pub fn distance_squared(inside: &[bool], w: usize, h: usize) -> Vec<f32> {
     for i in (0..w * h).filter(|&i| inside[i]) {
         grid[padded(i)] = INF;
     }
-    let n = pw.max(ph);
-    let (mut f, mut v, mut z) = (vec![0.0; n], vec![0; n], vec![0.0; n + 1]);
-    let mut col = vec![0.0; ph];
-    for x in 0..pw {
-        for (y, fy) in f[..ph].iter_mut().enumerate() {
-            *fy = grid[y * pw + x];
-        }
-        edt_1d(&f[..ph], &mut col, &mut v, &mut z);
-        for (y, d) in col.iter().enumerate() {
-            grid[y * pw + x] = *d;
-        }
-    }
-    for row in grid.chunks_exact_mut(pw) {
-        f[..pw].copy_from_slice(row);
-        edt_1d(&f[..pw], row, &mut v, &mut z);
-    }
+    // Columns run as rows of the transpose, then rows; every line is independent.
+    let mut cols = transpose(&grid, pw, ph);
+    edt_rows(&mut cols, ph);
+    let mut grid = transpose(&cols, ph, pw);
+    edt_rows(&mut grid, pw);
     (0..w * h).map(|i| grid[padded(i)]).collect()
+}
+
+/// Runs the 1D transform in place over every `len`-long row of `grid`.
+fn edt_rows(grid: &mut [f32], len: usize) {
+    par::chunks_mut(grid, len, |_, row| {
+        let f = row.to_vec();
+        let (mut v, mut z) = (vec![0; len], vec![0.0; len + 1]);
+        edt_1d(&f, row, &mut v, &mut z);
+    });
+}
+
+/// Transpose of a row-major `w`×`h` grid, in cache-sized tiles.
+fn transpose(src: &[f32], w: usize, h: usize) -> Vec<f32> {
+    const TILE: usize = 32;
+    let mut out = vec![0.0; w * h];
+    par::chunks_mut(&mut out, h * TILE, |b, block| {
+        let x0 = b * TILE;
+        for y0 in (0..h).step_by(TILE) {
+            for (dx, col) in block.chunks_mut(h).enumerate() {
+                for y in y0..(y0 + TILE).min(h) {
+                    col[y] = src[y * w + x0 + dx];
+                }
+            }
+        }
+    });
+    out
 }
 
 /// Lower envelope of the parabolas rooted at `f`, sampled at every index into `d`.
@@ -122,21 +137,22 @@ pub fn centerlines(inside: &[bool], w: usize, h: usize, max_width: f32) -> Optio
     let mut graph = Graph::trace(&sk, &d2, w, h);
     graph.prune();
 
-    let mut all = Vec::new();
-    let lines: Vec<Centerline> = (graph.branches.into_iter().flatten())
-        .map(|b| {
-            let raw: Vec<f32> = b.pts.iter().map(|s| width(s.1)).collect();
-            all.extend_from_slice(&raw);
-            let mut points: Vec<[f32; 2]> = b.pts.iter().map(|s| s.0).collect();
-            let mut widths = raw;
-            recenter(inside, w, h, &mut points, &mut widths, b.closed);
-            Centerline {
-                points,
-                widths: median5(&widths, b.closed),
-                closed: b.closed,
-            }
-        })
+    let branches: Vec<Branch> = graph.branches.into_iter().flatten().collect();
+    let mut all: Vec<f32> = branches
+        .iter()
+        .flat_map(|b| b.pts.iter().map(|s| width(s.1)))
         .collect();
+    let lines: Vec<Centerline> = par::map_range(branches.len(), |k| {
+        let b = &branches[k];
+        let mut widths: Vec<f32> = b.pts.iter().map(|s| width(s.1)).collect();
+        let mut points: Vec<[f32; 2]> = b.pts.iter().map(|s| s.0).collect();
+        recenter(inside, w, h, &mut points, &mut widths, b.closed);
+        Centerline {
+            points,
+            widths: median5(&widths, b.closed),
+            closed: b.closed,
+        }
+    });
     all.sort_by(f32::total_cmp);
     let p90 = *all.get((all.len().saturating_sub(1) as f32 * 0.9).round() as usize)?;
     // Crossings of several strokes widen locally; only a broad tail of wide points means a blob.
@@ -238,27 +254,39 @@ fn ring(m: &[bool], w: usize, h: usize, i: usize) -> [bool; 8] {
 
 /// Zhang–Suen thinning in place, to a skeleton at most a pixel or two thick.
 fn thin(m: &mut [bool], w: usize, h: usize) {
+    let mut live: Vec<usize> = (0..m.len()).filter(|&i| m[i]).collect();
     let mut doomed = Vec::new();
     loop {
         let mut changed = false;
         for step in 0..2 {
+            // Each step reads the mask as it stood, so its pixels test independently.
+            let m_ref = &*m;
+            let found = par::map_blocks(live.len(), |range| {
+                live[range]
+                    .iter()
+                    .copied()
+                    .filter(|&i| {
+                        let m = m_ref;
+                        let [p2, p3, p4, p5, p6, p7, p8, p9] = ring(m, w, h, i);
+                        let n = [p2, p3, p4, p5, p6, p7, p8, p9, p2];
+                        let count = n[..8].iter().filter(|&&b| b).count();
+                        let transitions = n.windows(2).filter(|p| !p[0] && p[1]).count();
+                        let side = if step == 0 {
+                            !(p2 && p4 && p6) && !(p4 && p6 && p8)
+                        } else {
+                            !(p2 && p4 && p8) && !(p2 && p6 && p8)
+                        };
+                        (2..=6).contains(&count) && transitions == 1 && side
+                    })
+                    .collect::<Vec<usize>>()
+            });
             doomed.clear();
-            doomed.extend((0..m.len()).filter(|&i| m[i]).filter(|&i| {
-                let [p2, p3, p4, p5, p6, p7, p8, p9] = ring(m, w, h, i);
-                let n = [p2, p3, p4, p5, p6, p7, p8, p9, p2];
-                let count = n[..8].iter().filter(|&&b| b).count();
-                let transitions = n.windows(2).filter(|p| !p[0] && p[1]).count();
-                let side = if step == 0 {
-                    !(p2 && p4 && p6) && !(p4 && p6 && p8)
-                } else {
-                    !(p2 && p4 && p8) && !(p2 && p6 && p8)
-                };
-                (2..=6).contains(&count) && transitions == 1 && side
-            }));
+            doomed.extend(found.into_iter().flatten());
             changed |= !doomed.is_empty();
             for &i in &doomed {
                 m[i] = false;
             }
+            live.retain(|&i| m[i]);
         }
         if !changed {
             break;
@@ -269,10 +297,11 @@ fn thin(m: &mut [bool], w: usize, h: usize) {
 /// Removes non-endpoint simple pixels (Yokoi 8-connectivity number 1), which leaves a minimal
 /// 8-connected skeleton without staircase corners that would look like junctions.
 fn drop_staircases(m: &mut [bool], w: usize, h: usize) {
+    let live: Vec<usize> = (0..m.len()).filter(|&i| m[i]).collect();
     let mut changed = true;
     while changed {
         changed = false;
-        for i in 0..m.len() {
+        for &i in &live {
             if !m[i] {
                 continue;
             }

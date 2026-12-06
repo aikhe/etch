@@ -157,8 +157,15 @@ pub fn to_luma_chroma(rgb: &[[u8; 3]]) -> Vec<LumaChroma> {
     let mut out = vec![LumaChroma::default(); rgb.len()];
     par::chunks_mut(&mut out, 8192, |i, chunk| {
         let base = i * 8192;
+        // Runs of one color convert once.
+        let mut last: Option<([u8; 3], LumaChroma)> = None;
         for (k, o) in chunk.iter_mut().enumerate() {
-            *o = LumaChroma::from_rgb8(rgb[base + k]);
+            let c = rgb[base + k];
+            *o = match last {
+                Some((prev, v)) if prev == c => v,
+                _ => LumaChroma::from_rgb8(c),
+            };
+            last = Some((c, *o));
         }
     });
     out

@@ -27,6 +27,27 @@ pub fn deblend(r: &Raster) -> Deblended {
             if !r.opaque[i] {
                 continue;
             }
+            // A pixel matching its whole 3×3 neighborhood mixes nothing at radius 1, and no
+            // radius-2 contrast can saturate past it.
+            if x > 0
+                && y > 0
+                && x + 1 < w
+                && y + 1 < h
+                && [
+                    i - w - 1,
+                    i - w,
+                    i - w + 1,
+                    i - 1,
+                    i + 1,
+                    i + w - 1,
+                    i + w,
+                    i + w + 1,
+                ]
+                .iter()
+                .all(|&j| r.rgb[j] == r.rgb[i])
+            {
+                continue;
+            }
             let at = |dx: isize, dy: isize| -> Option<[f32; 3]> {
                 let (xx, yy) = (x as isize + dx, y as isize + dy);
                 if xx < 0 || yy < 0 || xx >= w as isize || yy >= h as isize {

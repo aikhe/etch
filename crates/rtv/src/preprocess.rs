@@ -1,7 +1,5 @@
 //! Image statistics, automatic preset choice, resolution budgeting, and edge-preserving denoise.
 
-use std::collections::HashMap;
-
 use crate::Image;
 use crate::options::Preset;
 use crate::par;
@@ -70,8 +68,8 @@ pub fn analyze(r: &Raster) -> Stats {
         0.299 * c[0] as f32 + 0.587 * c[1] as f32 + 0.114 * c[2] as f32
     };
 
-    let mut counts: HashMap<[u8; 3], u32> = HashMap::new();
-    let mut coarse: HashMap<[u8; 3], u32> = HashMap::new();
+    let mut colors: Vec<u32> = Vec::with_capacity(n / (step * step) + w);
+    let mut coarse = vec![0u32; 1 << 12];
     let (mut sampled, mut transparent, mut edges) = (0u32, 0u32, 0u32);
     let mut laplacians = Vec::new();
     for y in (0..h).step_by(step) {
@@ -83,8 +81,10 @@ pub fn analyze(r: &Raster) -> Stats {
                 continue;
             }
             let c = r.rgb[i];
-            *counts.entry(c).or_default() += 1;
-            *coarse.entry(c.map(|v| v >> 4)).or_default() += 1;
+            colors.push(u32::from_be_bytes([0, c[0], c[1], c[2]]));
+            coarse[((c[0] as usize >> 4) << 8)
+                | ((c[1] as usize >> 4) << 4)
+                | (c[2] as usize >> 4)] += 1;
             if x > 0 && y > 0 && x + 1 < w && y + 1 < h {
                 let gx = luma(x + 1, y) - luma(x - 1, y);
                 let gy = luma(x, y + 1) - luma(x, y - 1);
@@ -101,12 +101,14 @@ pub fn analyze(r: &Raster) -> Stats {
         }
     }
     let opaque = (sampled - transparent).max(1) as f32;
-    let ranked = |m: HashMap<[u8; 3], u32>| {
-        let mut v: Vec<u32> = m.into_values().collect();
-        v.sort_unstable_by(|a, b| b.cmp(a));
-        v
-    };
-    let (sorted, coarse) = (ranked(counts), ranked(coarse));
+    // Exact color counts from runs of the sorted samples, most common first.
+    colors.sort_unstable();
+    let mut sorted: Vec<u32> = colors
+        .chunk_by(|a, b| a == b)
+        .map(|r| r.len() as u32)
+        .collect();
+    sorted.sort_unstable_by(|a, b| b.cmp(a));
+    coarse.sort_unstable_by(|a, b| b.cmp(a));
     let top = |k: usize| sorted.iter().take(k).sum::<u32>() as f32 / opaque;
     let noise = if laplacians.is_empty() {
         0.0
@@ -282,8 +284,11 @@ pub fn bilateral(r: &mut Raster, sigma_s: f32, sigma_r: f32) {
         .map(|d2| (-(d2 as f32) * inv_r).exp())
         .collect();
     let (w, h) = (r.width, r.height);
+    let all_opaque = r.opaque.iter().all(|&o| o);
     let pass = |src: &[[u8; 3]], opaque: &[bool], horizontal: bool| -> Vec<[u8; 3]> {
         let mut out = src.to_vec();
+        let stride = if horizontal { 1 } else { w as isize };
+        let len = if horizontal { w } else { h } as isize;
         par::chunks_mut(&mut out, w, |y, row| {
             for (x, o) in row.iter_mut().enumerate() {
                 let i = y * w + x;
@@ -291,32 +296,36 @@ pub fn bilateral(r: &mut Raster, sigma_s: f32, sigma_r: f32) {
                     continue;
                 }
                 let c0 = src[i];
+                // Taps inside the image along the pass direction.
+                let at = if horizontal { x } else { y } as isize;
+                let (lo, hi) = (-radius.min(at), radius.min(len - 1 - at));
+                let tap = |d: isize| (i as isize + d * stride) as usize;
+                let usable = |j: usize| all_opaque || opaque[j];
+                // A full window of one opaque color filters to itself.
+                if lo == -radius
+                    && hi == radius
+                    && (lo..=hi).all(|d| src[tap(d)] == c0 && usable(tap(d)))
+                {
+                    continue;
+                }
                 let mut acc = [0f32; 3];
                 let mut wsum = 0f32;
-                for d in -radius..=radius {
-                    let (xx, yy) = if horizontal {
-                        (x as isize + d, y as isize)
-                    } else {
-                        (x as isize, y as isize + d)
-                    };
-                    if xx < 0 || yy < 0 || xx >= w as isize || yy >= h as isize {
-                        continue;
-                    }
-                    let j = yy as usize * w + xx as usize;
-                    if !opaque[j] {
+                for d in lo..=hi {
+                    let j = tap(d);
+                    if !usable(j) {
                         continue;
                     }
                     let c = src[j];
-                    let dist2: usize = (0..3)
-                        .map(|k| (c[k] as i32 - c0[k] as i32).pow(2) as usize)
-                        .sum();
-                    let Some(&rw) = range.get(dist2) else {
+                    let dist2 = (c[0] as i32 - c0[0] as i32).pow(2)
+                        + (c[1] as i32 - c0[1] as i32).pow(2)
+                        + (c[2] as i32 - c0[2] as i32).pow(2);
+                    let Some(&rw) = range.get(dist2 as usize) else {
                         continue;
                     };
                     let wt = spatial[(d + radius) as usize] * rw;
-                    for k in 0..3 {
-                        acc[k] += wt * c[k] as f32;
-                    }
+                    acc[0] += wt * c[0] as f32;
+                    acc[1] += wt * c[1] as f32;
+                    acc[2] += wt * c[2] as f32;
                     wsum += wt;
                 }
                 *o = acc.map(|v| (v / wsum).round().clamp(0.0, 255.0) as u8);

@@ -47,10 +47,16 @@ pub fn segment(r: &Raster, db: &Deblended, palette: &[[u8; 3]], p: &Params) -> S
 
     let mut best = vec![NO_LABEL; w * h];
     par::chunks_mut(&mut best, w, |y, row| {
+        let mut last: Option<([u8; 3], u16)> = None;
         for (x, o) in row.iter_mut().enumerate() {
             let i = y * w + x;
             if r.opaque[i] {
-                *o = nearest(&pal, lc[i]).0 as u16;
+                let c = db.rgb[i];
+                *o = match last {
+                    Some((prev, l)) if prev == c => l,
+                    _ => nearest(&pal, lc[i]).0 as u16,
+                };
+                last = Some((c, *o));
             }
         }
     });
@@ -77,32 +83,6 @@ enum Fate {
     Split(u32, u32),
 }
 
-/// Boundary crack count per region, including cracks against transparency and the image edge.
-fn perimeters(region: &[u32], count: usize, w: usize, h: usize) -> Vec<u32> {
-    let mut per = vec![0u32; count];
-    for y in 0..h {
-        for x in 0..w {
-            let id = region[y * w + x];
-            if id == NONE {
-                continue;
-            }
-            let diff = |xx: isize, yy: isize| {
-                xx < 0
-                    || yy < 0
-                    || xx >= w as isize
-                    || yy >= h as isize
-                    || region[yy as usize * w + xx as usize] != id
-            };
-            let (xi, yi) = (x as isize, y as isize);
-            per[id as usize] += [(1, 0), (-1, 0), (0, 1), (0, -1)]
-                .into_iter()
-                .filter(|&(dx, dy)| diff(xi + dx, yi + dy))
-                .count() as u32;
-        }
-    }
-    per
-}
-
 /// One cleanup pass over the region graph, before speck absorption:
 /// - anti-alias bridges (thin or tiny regions whose color sits on the segment between two
 ///   bigger neighbors they separate) dissolve pixel by pixel into those neighbors, which
@@ -124,8 +104,7 @@ fn refine(
     if regions.len() < 2 {
         return false;
     }
-    let adj = adjacency(&region, regions.len(), w, h);
-    let per = perimeters(&region, regions.len(), w, h);
+    let (adj, per) = adjacency_and_perimeter(&region, regions.len(), w, h);
     let color = |r: u32| pal[regions[r as usize].label as usize];
     // Strict total order so every merge points at a bigger region and chains cannot cycle.
     let bigger = |a: u32, b: u32| {
@@ -317,6 +296,15 @@ fn relax(
                     if own == NO_LABEL {
                         continue;
                     }
+                    // Inside a patch of its best label, no candidate differs.
+                    if best[i] == own
+                        && (x == 0 || cur[i - 1] == own)
+                        && (x + 1 == w || cur[i + 1] == own)
+                        && (y == 0 || cur[i - w] == own)
+                        && (y + 1 == h || cur[i + w] == own)
+                    {
+                        continue;
+                    }
                     let mut nb: [(u16, f32); 4] = [(NO_LABEL, 0.0); 4];
                     if x > 0 {
                         nb[0] = (cur[i - 1], hw[i - 1]);
@@ -360,10 +348,42 @@ fn relax(
     }
 }
 
-/// 4-connected components by two-pass union-find. Returns per-pixel ids and regions.
+/// A horizontal run of one label: `x0..x1` on its row.
+#[derive(Clone, Copy)]
+struct Run {
+    x0: u32,
+    x1: u32,
+    label: u16,
+}
+
+/// 4-connected components: label runs per row (in parallel), union-find over runs that
+/// overlap with the same label on the next row, then ids in raster order of first pixel.
+/// Returns per-pixel ids and regions.
 pub fn components(labels: &[u16], w: usize, h: usize) -> (Vec<u32>, Vec<Region>) {
-    let n = w * h;
-    let mut parent: Vec<u32> = (0..n as u32).collect();
+    let rows: Vec<Vec<Run>> = par::map_range(h, |y| {
+        let row = &labels[y * w..(y + 1) * w];
+        let mut runs = Vec::new();
+        let mut x0 = 0;
+        for x in 1..=w {
+            if x == w || row[x] != row[x0] {
+                if row[x0] != NO_LABEL {
+                    runs.push(Run {
+                        x0: x0 as u32,
+                        x1: x as u32,
+                        label: row[x0],
+                    });
+                }
+                x0 = x;
+            }
+        }
+        runs
+    });
+    let mut start = vec![0usize; h + 1];
+    for y in 0..h {
+        start[y + 1] = start[y] + rows[y].len();
+    }
+    let runs: Vec<Run> = rows.into_iter().flatten().collect();
+    let mut parent: Vec<u32> = (0..runs.len() as u32).collect();
     fn find(parent: &mut [u32], mut i: u32) -> u32 {
         while parent[i as usize] != i {
             let gp = parent[parent[i as usize] as usize];
@@ -372,99 +392,129 @@ pub fn components(labels: &[u16], w: usize, h: usize) -> (Vec<u32>, Vec<Region>)
         }
         i
     }
-    let union = |parent: &mut [u32], a: u32, b: u32| {
-        let (ra, rb) = (find(parent, a), find(parent, b));
-        if ra < rb {
-            parent[rb as usize] = ra;
-        } else if rb < ra {
-            parent[ra as usize] = rb;
-        }
-    };
-    for y in 0..h {
-        for x in 0..w {
-            let i = y * w + x;
-            let l = labels[i];
-            if l == NO_LABEL {
-                continue;
+    for y in 1..h {
+        let (mut a, mut b) = (start[y - 1], start[y]);
+        while a < start[y] && b < start[y + 1] {
+            let (ra, rb) = (runs[a], runs[b]);
+            if ra.x0 < rb.x1 && rb.x0 < ra.x1 && ra.label == rb.label {
+                let (pa, pb) = (find(&mut parent, a as u32), find(&mut parent, b as u32));
+                // The smaller root wins, so roots stay the earliest run in raster order.
+                if pa < pb {
+                    parent[pb as usize] = pa;
+                } else if pb < pa {
+                    parent[pa as usize] = pb;
+                }
             }
-            if x > 0 && labels[i - 1] == l {
-                union(&mut parent, i as u32, (i - 1) as u32);
-            }
-            if y > 0 && labels[i - w] == l {
-                union(&mut parent, i as u32, (i - w) as u32);
+            if ra.x1 <= rb.x1 {
+                a += 1;
+            } else {
+                b += 1;
             }
         }
     }
-    let mut id = vec![NONE; n];
+    let mut run_id = vec![NONE; runs.len()];
     let mut regions: Vec<Region> = Vec::new();
     for y in 0..h {
-        for x in 0..w {
-            let i = y * w + x;
-            if labels[i] == NO_LABEL {
-                continue;
-            }
-            let root = find(&mut parent, i as u32) as usize;
-            let rid = if root == i {
+        for k in start[y]..start[y + 1] {
+            let root = find(&mut parent, k as u32) as usize;
+            let run = runs[k];
+            let rid = if root == k {
                 regions.push(Region {
-                    label: labels[i],
+                    label: run.label,
                     area: 0,
                     touches_border: false,
-                    bbox: [x as u32, y as u32, x as u32, y as u32],
+                    bbox: [run.x0, y as u32, run.x1 - 1, y as u32],
                 });
                 (regions.len() - 1) as u32
             } else {
-                id[root]
+                run_id[root]
             };
-            id[i] = rid;
+            run_id[k] = rid;
             let reg = &mut regions[rid as usize];
-            reg.area += 1;
-            reg.touches_border |= x == 0 || y == 0 || x + 1 == w || y + 1 == h;
+            reg.area += run.x1 - run.x0;
+            reg.touches_border |= run.x0 == 0 || run.x1 as usize == w || y == 0 || y + 1 == h;
             reg.bbox = [
-                reg.bbox[0].min(x as u32),
+                reg.bbox[0].min(run.x0),
                 reg.bbox[1].min(y as u32),
-                reg.bbox[2].max(x as u32),
+                reg.bbox[2].max(run.x1 - 1),
                 reg.bbox[3].max(y as u32),
             ];
         }
     }
+    let mut id = vec![NONE; w * h];
+    par::chunks_mut(&mut id, w, |y, row| {
+        for k in start[y]..start[y + 1] {
+            let run = runs[k];
+            row[run.x0 as usize..run.x1 as usize].fill(run_id[k]);
+        }
+    });
     (id, regions)
 }
 
 /// Region adjacency graph as `(neighbor, shared crack count)` lists.
 pub fn adjacency(region: &[u32], count: usize, w: usize, h: usize) -> Vec<Vec<(u32, u32)>> {
-    let mut keys: Vec<u64> = Vec::new();
-    let mut push = |a: u32, b: u32| {
-        if a != b && a != NONE && b != NONE {
-            let (lo, hi) = if a < b { (a, b) } else { (b, a) };
-            keys.push(((lo as u64) << 32) | hi as u64);
-        }
-    };
-    for y in 0..h {
+    adjacency_and_perimeter(region, count, w, h).0
+}
+
+/// Region adjacency graph, and each region's boundary crack count including cracks against
+/// transparency and the image edge.
+fn adjacency_and_perimeter(
+    region: &[u32],
+    count: usize,
+    w: usize,
+    h: usize,
+) -> (Vec<Vec<(u32, u32)>>, Vec<u32>) {
+    // Per row: pair keys of cracks between two regions, and regions cracked against nothing.
+    let rows: Vec<(Vec<u64>, Vec<u32>)> = par::map_range(h, |y| {
+        let mut keys = Vec::new();
+        let mut open = Vec::new();
+        let mut push = |a: u32, b: u32| {
+            if a == b {
+                return;
+            }
+            match (a == NONE, b == NONE) {
+                (false, false) => {
+                    let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+                    keys.push(((lo as u64) << 32) | hi as u64);
+                }
+                (false, true) => open.push(a),
+                (true, false) => open.push(b),
+                (true, true) => {}
+            }
+        };
         for x in 0..w {
             let i = y * w + x;
-            if x + 1 < w {
-                push(region[i], region[i + 1]);
+            let r = region[i];
+            push(r, if x + 1 < w { region[i + 1] } else { NONE });
+            push(r, if y + 1 < h { region[i + w] } else { NONE });
+            if x == 0 {
+                push(r, NONE);
             }
-            if y + 1 < h {
-                push(region[i], region[i + w]);
+            if y == 0 {
+                push(r, NONE);
             }
+        }
+        (keys, open)
+    });
+    let mut per = vec![0u32; count];
+    let mut keys = Vec::new();
+    for (k, open) in rows {
+        keys.extend(k);
+        for r in open {
+            per[r as usize] += 1;
         }
     }
     keys.sort_unstable();
     let mut adj = vec![Vec::new(); count];
-    let mut i = 0;
-    while i < keys.len() {
-        let mut j = i;
-        while j < keys.len() && keys[j] == keys[i] {
-            j += 1;
-        }
-        let (a, b) = ((keys[i] >> 32) as u32, keys[i] as u32);
-        let shared = (j - i) as u32;
+    for run in keys.chunk_by(|a, b| a == b) {
+        let (a, b) = ((run[0] >> 32) as u32, run[0] as u32);
+        let shared = run.len() as u32;
         adj[a as usize].push((b, shared));
         adj[b as usize].push((a, shared));
-        i = j;
+        per[a as usize] += shared;
+        per[b as usize] += shared;
     }
-    adj
+    (adj, per)
 }
 
 /// Merges regions below `min_area` into their best neighbor (long shared border, close color),
