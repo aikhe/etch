@@ -21,13 +21,15 @@ use crate::svg::{Item, Paint, Scene};
 const PASSES: [f32; 3] = [0.8, 0.5, 0.3];
 /// Half-width (px) of the source window integrated across an edge.
 const REACH: f32 = 2.0;
+/// Fall (in the 0..1 field between the two sides) that ends one side of the edge window.
+const TURN: f32 = 0.15;
 /// Largest move (px) of a point in one pass.
 const MAX_STEP: f32 = 0.5;
 /// Gaussian sigma (points) smoothing the moves along a chain.
 const STEP_SIGMA: f32 = 1.5;
-/// Moves fade in over this many points from each pinned junction or corner, so the narrow
-/// wedges that meet there keep their shape.
-const PIN_TAPER: f32 = 8.0;
+/// Moves fade in over this many points from each chain end, so the chains meeting at a
+/// junction stay joined smoothly.
+const END_TAPER: f32 = 8.0;
 /// Squared error (sRGB², summed over channels) a nudge must save per curve segment it adds.
 const SEG_COST: f64 = 10_000.0;
 /// Width (px) of the ribbon that stands in for a side's fill next to its chain.
@@ -298,13 +300,27 @@ fn propose(
         }
     };
     let old = flatten(&shape.curve);
+    // The open span between the pins around each point: tangents and smoothing stay inside it,
+    // so a sharp pinned corner keeps both flanks to themselves.
+    let span = |i: usize| -> (isize, isize) {
+        if periodic {
+            return (isize::MIN, isize::MAX);
+        }
+        let k = shape.fixed.partition_point(|&f| f < i);
+        let lo = if k > 0 { shape.fixed[k - 1] } else { 0 };
+        let hi = shape.fixed.get(k).copied().unwrap_or(n - 1);
+        // A pin itself sits between two spans; it never moves.
+        (lo as isize, hi.min(n - 1) as isize)
+    };
     let mut normal = vec![[0f32; 2]; n];
     let mut step = vec![0f32; n];
     for i in 0..n {
-        let t = [
-            at(i as isize + 2)[0] - at(i as isize - 2)[0],
-            at(i as isize + 2)[1] - at(i as isize - 2)[1],
-        ];
+        let (lo, hi) = span(i);
+        let (a, b) = (
+            at((i as isize - 2).clamp(lo, hi)),
+            at((i as isize + 2).clamp(lo, hi)),
+        );
+        let t = [b[0] - a[0], b[1] - a[1]];
         let len = t[0].hypot(t[1]);
         if len < 1e-6 {
             continue;
@@ -322,41 +338,37 @@ fn propose(
         let here = (q[0] - p[0]) * normal[i][0] + (q[1] - p[1]) * normal[i][1];
         step[i] = (edge - here).clamp(-MAX_STEP, MAX_STEP);
     }
-    // Neighbors share a move; pins stay put.
+    // Neighbors within a span share a move along their normals. Pins keep their place but not
+    // their neighbors: a corner's flanks still settle onto the source edge. Only the chain ends,
+    // shared with other chains, fade the moves out.
     let radius = (2.5 * STEP_SIGMA).ceil() as isize;
     let kernel: Vec<f32> = (-radius..=radius)
         .map(|d| (-(d * d) as f32 / (2.0 * STEP_SIGMA * STEP_SIGMA)).exp())
         .collect();
-    let norm: f32 = kernel.iter().sum();
-    // Moves fade out toward each pin.
-    let taper = |i: usize| -> f32 {
-        let d = shape
-            .fixed
-            .iter()
-            .map(|&f| {
-                let d = i.abs_diff(f.min(n - 1));
-                if periodic { d.min(n - d) } else { d }
-            })
-            .min()
-            .unwrap_or(usize::MAX);
-        (d as f32 / PIN_TAPER).min(1.0)
-    };
     let smooth: Vec<f32> = (0..n)
         .map(|i| {
-            let s: f32 = kernel
-                .iter()
-                .enumerate()
-                .map(|(k, &w)| {
-                    let j = i as isize + k as isize - radius;
-                    let j = if periodic {
-                        j.rem_euclid(n as isize)
-                    } else {
-                        j.clamp(0, n as isize - 1)
-                    };
-                    w * step[j as usize]
-                })
-                .sum();
-            s / norm * damp * taper(i)
+            let (lo, hi) = span(i);
+            let (mut s, mut norm) = (0f32, 0f32);
+            for (k, &w) in kernel.iter().enumerate() {
+                let j = i as isize + k as isize - radius;
+                let j = if periodic {
+                    j.rem_euclid(n as isize)
+                } else if (lo..=hi).contains(&j) {
+                    j
+                } else {
+                    continue;
+                };
+                s += w * step[j as usize];
+                norm += w;
+            }
+            let end = if periodic {
+                usize::MAX
+            } else if shape.fixed.binary_search(&i).is_ok() {
+                0
+            } else {
+                i.min(n - 1 - i)
+            };
+            s / norm.max(1e-6) * damp * (end as f32 / END_TAPER).min(1.0)
         })
         .collect();
     if smooth.iter().all(|s| s.abs() < 0.02) {
@@ -378,8 +390,8 @@ fn propose(
 }
 
 /// Offset (px, along `nrm`) of the source edge between the two sides near `p`: across a
-/// box-filtered step from 0 to 1 the coverage integral over `[-REACH, REACH]` is
-/// `REACH - edge`. Pixels of third regions read as the nearer side. `None` for faint edges and
+/// box-filtered step from 0 to 1 the coverage integral over `[lo, hi]` (up to `REACH` each way)
+/// is `hi - edge`. Pixels of third regions read as the nearer side. `None` for faint edges and
 /// windows the edge does not cross cleanly.
 fn edge_offset(ctx: &Ctx, p: P, nrm: P, [left, right]: [u32; 2]) -> Option<f32> {
     let (ca, cb) = ((ctx.paint)(left, p), (ctx.paint)(right, p));
@@ -414,20 +426,35 @@ fn edge_offset(ctx: &Ctx, p: P, nrm: P, [left, right]: [u32; 2]) -> Option<f32> 
         let bottom = field(x0, y0 + 1) * (1.0 - tx) + field(x0 + 1, y0 + 1) * tx;
         top * (1.0 - ty) + bottom * ty
     };
-    const STEPS: i32 = 8;
+    const STEPS: usize = 8;
     let ds = 2.0 * REACH / STEPS as f32;
-    let mut integral = 0.0;
-    for k in 0..=STEPS {
+    let v: [f32; STEPS + 1] = std::array::from_fn(|k| {
         let s = -REACH + k as f32 * ds;
-        let v = sample(p[0] + nrm[0] * s, p[1] + nrm[1] * s);
-        integral += if k == 0 || k == STEPS {
-            0.5 * v * ds
-        } else {
-            v * ds
-        };
+        sample(p[0] + nrm[0] * s, p[1] + nrm[1] * s)
+    });
+    // Each side of the window ends where the field turns back: past a narrow feature's far
+    // edge, or across the other flank of a sharp notch, it would read as a nearer edge.
+    let mid = STEPS / 2;
+    let mut hi = mid;
+    while hi < STEPS && v[hi + 1] >= v[hi] - TURN {
+        hi += 1;
     }
-    let edge = REACH - integral;
-    (edge.abs() < 1.2).then_some(edge)
+    let mut lo = mid;
+    while lo > 0 && v[lo - 1] <= v[lo] + TURN {
+        lo -= 1;
+    }
+    // Shift back from a slip to the extreme sample of each side.
+    let hi = (mid..=hi).max_by(|&a, &b| v[a].total_cmp(&v[b]).then(a.cmp(&b)))?;
+    let lo = (lo..=mid).min_by(|&a, &b| v[a].total_cmp(&v[b]).then(a.cmp(&b)))?;
+    if hi == mid || lo == mid {
+        return None;
+    }
+    // Over `[s_lo, s_hi]` a step from 0 to 1 at `edge` integrates to `s_hi - edge`.
+    let integral: f32 = (lo..hi).map(|k| 0.5 * (v[k] + v[k + 1]) * ds).sum();
+    let s_hi = -REACH + hi as f32 * ds;
+    let s_lo = -REACH + lo as f32 * ds;
+    let edge = s_hi - integral;
+    (edge.abs() < 1.2 && edge > s_lo && edge < s_hi).then_some(edge)
 }
 
 /// Point of `poly` nearest `p`, searched around segment `hint`.
@@ -510,7 +537,19 @@ fn scores(ctx: &Ctx, old: &[P], new: &[P], [left, right]: [u32; 2], closed: bool
         ));
     }
     let error = |poly: &[P]| -> f64 {
-        let cov = coverage_at(&ribbon(poly), &pixels);
+        // A closed chain is its own outline: the right side is its inside when it winds
+        // clockwise on screen (positive area with y down). A ribbon would fold over itself
+        // inside a loop narrower than `RIBBON`.
+        let cov = if closed {
+            let inside = coverage_at(poly, &pixels);
+            if signed_area(poly) > 0.0 {
+                inside
+            } else {
+                inside.into_iter().map(|c| 1.0 - c).collect()
+            }
+        } else {
+            coverage_at(&ribbon(poly), &pixels)
+        };
         cov.iter()
             .zip(&colors)
             .map(|(&f, &(a, b, s))| {
@@ -521,6 +560,17 @@ fn scores(ctx: &Ctx, old: &[P], new: &[P], [left, right]: [u32; 2], closed: bool
             .sum()
     };
     (error(old), error(new))
+}
+
+/// Shoelace area of a closed outline; positive when it turns right-handed with y down.
+fn signed_area(poly: &[P]) -> f32 {
+    let n = poly.len();
+    0.5 * (0..n)
+        .map(|k| {
+            let (a, b) = (poly[k], poly[(k + 1) % n]);
+            a[0] * b[1] - b[0] * a[1]
+        })
+        .sum::<f32>()
 }
 
 /// A band of width `RIBBON` along the right-hand side of `poly`, as one closed outline.
@@ -1147,5 +1197,90 @@ mod tests {
             }
         }
         assert!(moved >= 2);
+    }
+
+    #[test]
+    fn corner_flanks_settle_while_pins_stay() {
+        let palette: [[u8; 3]; 2] = [[20, 30, 40], [230, 220, 200]];
+        let points: Vec<P> = (0..=32).map(|y| [10.0, y as f32]).collect();
+        let fixed = vec![0, 16, 32];
+        let shape = Shape {
+            curve: fit(&points, &fixed, 0.2),
+            points,
+            fixed,
+            prim: None,
+        };
+        let (src, seg) = edge_scene(10.4);
+        let paint = |r: u32, _: P| palette[r as usize].map(f32::from);
+        let ctx = Ctx {
+            seg: &seg,
+            source: &src,
+            paint: &paint,
+            fit_tol: 0.2,
+        };
+        let (pts, _) = propose(&shape, [1, 0], false, &ctx, 1.0).expect("a better edge");
+        assert_eq!(pts[0], [10.0, 0.0]);
+        assert_eq!(pts[16], [10.0, 16.0]);
+        assert_eq!(pts[32], [10.0, 32.0]);
+        // Two points from the corner, the flank has nearly reached the edge.
+        for i in [14, 18] {
+            assert!(pts[i][0] > 10.25, "point {i} at {:?}", pts[i]);
+        }
+    }
+
+    #[test]
+    fn small_closed_loop_scores_its_true_outline_best() {
+        // A dark disc of radius 2 on light, box-filtered, with regions split at pixel centers.
+        let (w, h, c, r) = (16, 16, 8.0f32, 2.0f32);
+        let inside = |x: f32, y: f32| (x - c).hypot(y - c) < r;
+        let palette: [[f32; 3]; 2] = [[230.0, 220.0, 200.0], [20.0, 30.0, 40.0]];
+        let src = raster(w, h, |x, y| {
+            let mut cov = 0.0;
+            for k in 0..16 {
+                let (sx, sy) = ((k % 4) as f32 + 0.5, (k / 4) as f32 + 0.5);
+                cov += f32::from(inside(x as f32 + sx / 4.0, y as f32 + sy / 4.0)) / 16.0;
+            }
+            [0, 1, 2].map(|k| (palette[0][k] + (palette[1][k] - palette[0][k]) * cov).round() as u8)
+        });
+        let region: Vec<u32> = (0..w * h)
+            .map(|i| u32::from(inside((i % w) as f32 + 0.5, (i / w) as f32 + 0.5)))
+            .collect();
+        let regions = (0..2)
+            .map(|id| Region {
+                label: id as u16,
+                area: region.iter().filter(|&&v| v == id).count() as u32,
+                touches_border: id == 0,
+                bbox: [0, 0, w as u32 - 1, h as u32 - 1],
+            })
+            .collect();
+        let seg = Segmentation {
+            width: w,
+            height: h,
+            region,
+            regions,
+        };
+        let paint = |id: u32, _: P| palette[id as usize];
+        let ctx = Ctx {
+            seg: &seg,
+            source: &src,
+            paint: &paint,
+            fit_tol: 0.2,
+        };
+        // Clockwise on screen keeps the disc on the right; counter-clockwise on the left.
+        for (dir, sides) in [(1.0f32, [0, 1]), (-1.0, [1, 0])] {
+            let circle = |radius: f32| -> Vec<P> {
+                (0..=32)
+                    .map(|k| {
+                        let a = dir * k as f32 * std::f32::consts::TAU / 32.0;
+                        [c + radius * a.cos(), c + radius * a.sin()]
+                    })
+                    .collect()
+            };
+            let truth = circle(r);
+            for wrong in [1.2, 2.8] {
+                let (good, bad) = scores(&ctx, &truth, &circle(wrong), sides, true);
+                assert!(good < bad, "dir {dir}, radius {wrong}: {good} >= {bad}");
+            }
+        }
     }
 }
