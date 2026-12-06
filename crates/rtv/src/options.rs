@@ -1,0 +1,263 @@
+//! Public tracing options and their resolution into internal pipeline parameters.
+
+use std::fmt;
+use std::str::FromStr;
+
+/// Image family the pipeline is tuned for. `Auto` picks one from image statistics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Preset {
+    #[default]
+    Auto,
+    Icon,
+    Lineart,
+    Cel,
+    Shaded,
+    Photo,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Detail {
+    Low,
+    #[default]
+    Normal,
+    High,
+    Ultra,
+}
+
+/// Palette constraint: a maximum count, or an exact fixed palette.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Colors {
+    Max(u16),
+    Fixed(Vec<[u8; 3]>),
+}
+
+/// What happens to the exterior background (border-touching dominant color).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Background {
+    /// One backdrop rect in the background color; background regions are not traced.
+    #[default]
+    Fill,
+    /// Background regions are dropped, leaving transparency.
+    Remove,
+    /// Background regions are traced like any other shape.
+    Keep,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Layout {
+    /// Back-to-front painter's stack: holes covered by children are dropped and backing
+    /// edges are tucked under their neighbors, so no anti-alias seams show.
+    #[default]
+    Stacked,
+    /// Every shape is an exact compound path built from shared edges, with zero overlap.
+    Cutouts,
+}
+
+/// How stacked layout hides conflation seams between abutting shapes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Seam {
+    /// Offset backing edges outward under the neighbor painted on top.
+    #[default]
+    Tuck,
+    /// Thin same-color stroke along backing edges only.
+    Stroke,
+    /// Exact shared edges, no seam treatment.
+    None,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Options {
+    pub preset: Preset,
+    pub detail: Option<Detail>,
+    pub colors: Option<Colors>,
+    /// Curve smoothing, 0 (sharp) ..= 1 (smooth).
+    pub smooth: Option<f32>,
+    pub background: Background,
+    pub layout: Layout,
+    /// Solid fills only. M1 always emits solid fills; gradients arrive with M3.
+    pub flat: bool,
+    pub trim: bool,
+    pub max_paths: Option<usize>,
+    pub seam: Seam,
+}
+
+/// Parse error for option strings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParseError(pub String);
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+macro_rules! parse_enum {
+    ($ty:ty, $($name:literal => $v:expr),+ $(,)?) => {
+        impl FromStr for $ty {
+            type Err = ParseError;
+            fn from_str(s: &str) -> Result<Self, ParseError> {
+                match s.to_ascii_lowercase().as_str() {
+                    $($name => Ok($v),)+
+                    _ => Err(ParseError(format!(
+                        "unknown value `{s}` (expected one of: {})",
+                        [$($name),+].join(", ")
+                    ))),
+                }
+            }
+        }
+    };
+}
+
+parse_enum!(Preset, "auto" => Preset::Auto, "icon" => Preset::Icon, "lineart" => Preset::Lineart,
+    "cel" => Preset::Cel, "shaded" => Preset::Shaded, "photo" => Preset::Photo);
+parse_enum!(Detail, "low" => Detail::Low, "normal" => Detail::Normal, "high" => Detail::High,
+    "ultra" => Detail::Ultra);
+parse_enum!(Background, "fill" => Background::Fill, "remove" => Background::Remove,
+    "keep" => Background::Keep);
+parse_enum!(Layout, "stacked" => Layout::Stacked, "cutouts" => Layout::Cutouts);
+parse_enum!(Seam, "tuck" => Seam::Tuck, "stroke" => Seam::Stroke, "none" => Seam::None);
+
+impl FromStr for Colors {
+    type Err = ParseError;
+
+    /// Accepts a count (`12`) or a comma-separated hex palette (`#111827,3b82f6,#fff`).
+    fn from_str(s: &str) -> Result<Self, ParseError> {
+        let s = s.trim();
+        if let Ok(n) = s.parse::<u16>() {
+            return if (2..=256).contains(&n) {
+                Ok(Colors::Max(n))
+            } else {
+                Err(ParseError(format!("color count {n} is outside 2..=256")))
+            };
+        }
+        let palette = s.split(',').map(parse_hex).collect::<Result<Vec<_>, _>>()?;
+        if palette.is_empty() || palette.len() > 256 {
+            return Err(ParseError("fixed palette needs 1..=256 colors".into()));
+        }
+        Ok(Colors::Fixed(palette))
+    }
+}
+
+fn parse_hex(s: &str) -> Result<[u8; 3], ParseError> {
+    let h = s.trim().trim_start_matches('#');
+    let bad = || ParseError(format!("invalid hex color `{s}`"));
+    let nibble =
+        |i: usize| u8::from_str_radix(h.get(i..i + 1).ok_or_else(bad)?, 16).map_err(|_| bad());
+    match h.len() {
+        3 => Ok([nibble(0)? * 17, nibble(1)? * 17, nibble(2)? * 17]),
+        6 => {
+            let byte = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).map_err(|_| bad());
+            Ok([byte(0)?, byte(2)?, byte(4)?])
+        }
+        _ => Err(bad()),
+    }
+}
+
+/// Fully resolved knobs for one trace. Lengths are in processing-space pixels.
+#[derive(Clone, Debug)]
+pub(crate) struct Params {
+    pub max_colors: usize,
+    pub fixed_palette: Option<Vec<[u8; 3]>>,
+    /// Oklab distance under which palette entries merge.
+    pub merge_de: f32,
+    /// Regions smaller than this are absorbed into a neighbor.
+    pub min_area: u32,
+    /// Tiny regions at least `keep_area` px and this far (LumaChroma) from every neighbor survive.
+    pub keep_contrast: f32,
+    pub keep_area: u32,
+    pub mrf_lambda: f32,
+    pub mrf_sigma: f32,
+    pub mrf_sweeps: u32,
+    pub smooth: f32,
+    pub fit_tol: f32,
+    pub corner_cos: f32,
+    pub denoise: bool,
+    pub pixel_budget: usize,
+    pub max_regions: usize,
+    pub tuck: f32,
+    pub seam: Seam,
+}
+
+impl Params {
+    pub fn resolve(preset: Preset, options: &Options) -> Self {
+        debug_assert!(preset != Preset::Auto);
+        let detail = options.detail.unwrap_or_default();
+        // (colors, merge_de, min_area, lambda, smooth, fit_tol, corner_cos, denoise)
+        let (colors, merge_de, min_area, lambda, smooth, fit_tol, corner_cos, denoise) =
+            match preset {
+                Preset::Icon => (16, 0.025, 12.0, 0.010, 0.3, 0.45, 0.62, false),
+                Preset::Lineart => (6, 0.05, 8.0, 0.006, 0.4, 0.45, 0.5, false),
+                Preset::Cel | Preset::Auto => (24, 0.025, 10.0, 0.008, 0.4, 0.45, 0.55, false),
+                Preset::Shaded => (48, 0.018, 16.0, 0.010, 0.5, 0.6, 0.5, false),
+                Preset::Photo => (64, 0.015, 24.0, 0.014, 0.5, 0.75, 0.45, true),
+            };
+        // (color scale, merge scale, area scale, fit scale, keep_area, budget, regions)
+        let (cs, ms, area_s, fit_s, keep_area, budget, regions): (
+            f32,
+            f32,
+            f32,
+            f32,
+            u32,
+            usize,
+            usize,
+        ) = match detail {
+            Detail::Low => (0.5, 1.4, 3.0, 1.8, 0, 600_000, 1_500),
+            Detail::Normal => (1.0, 1.0, 1.0, 1.0, 0, 2_000_000, 6_000),
+            Detail::High => (1.5, 0.85, 0.5, 0.8, 4, 4_000_000, 15_000),
+            Detail::Ultra => (2.0, 0.7, 0.3, 0.65, 2, 8_000_000, 40_000),
+        };
+        let (max_colors, fixed_palette) = match &options.colors {
+            Some(Colors::Max(n)) => (*n as usize, None),
+            Some(Colors::Fixed(p)) => (p.len(), Some(p.clone())),
+            None => (((colors as f32 * cs).round() as usize).clamp(2, 256), None),
+        };
+        Self {
+            max_colors,
+            fixed_palette,
+            merge_de: merge_de * ms,
+            min_area: (min_area * area_s).round().max(1.0) as u32,
+            keep_contrast: 0.22,
+            keep_area,
+            mrf_lambda: lambda,
+            mrf_sigma: 0.06,
+            mrf_sweeps: 4,
+            smooth: options.smooth.unwrap_or(smooth).clamp(0.0, 1.0),
+            fit_tol: fit_tol * fit_s,
+            corner_cos,
+            denoise,
+            pixel_budget: budget,
+            max_regions: options.max_paths.unwrap_or(regions).max(1),
+            tuck: 0.8,
+            seam: options.seam,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_colors() {
+        assert_eq!("12".parse::<Colors>(), Ok(Colors::Max(12)));
+        assert_eq!(
+            "#111827,3b82f6,#fff".parse::<Colors>(),
+            Ok(Colors::Fixed(vec![
+                [0x11, 0x18, 0x27],
+                [0x3b, 0x82, 0xf6],
+                [255, 255, 255]
+            ]))
+        );
+        assert!("1".parse::<Colors>().is_err());
+        assert!("#12345".parse::<Colors>().is_err());
+    }
+
+    #[test]
+    fn parses_enums_case_insensitively() {
+        assert_eq!("Ultra".parse::<Detail>(), Ok(Detail::Ultra));
+        assert_eq!("cutouts".parse::<Layout>(), Ok(Layout::Cutouts));
+        assert!("wat".parse::<Preset>().is_err());
+    }
+}

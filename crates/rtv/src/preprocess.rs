@@ -1,0 +1,334 @@
+//! Image statistics, automatic preset choice, resolution budgeting, and edge-preserving denoise.
+
+use std::collections::HashMap;
+
+use crate::Image;
+use crate::options::Preset;
+use crate::par;
+
+/// Opaque RGB working raster. Pixels with alpha below 128 are transparent.
+#[derive(Clone, Debug)]
+pub struct Raster {
+    pub width: usize,
+    pub height: usize,
+    pub rgb: Vec<[u8; 3]>,
+    pub opaque: Vec<bool>,
+}
+
+impl Raster {
+    pub fn from_image(img: &Image) -> Self {
+        let n = img.width as usize * img.height as usize;
+        let mut rgb = Vec::with_capacity(n);
+        let mut opaque = Vec::with_capacity(n);
+        for px in img.rgba.chunks_exact(4) {
+            rgb.push([px[0], px[1], px[2]]);
+            opaque.push(px[3] >= 128);
+        }
+        Self {
+            width: img.width as usize,
+            height: img.height as usize,
+            rgb,
+            opaque,
+        }
+    }
+}
+
+/// Global statistics that drive `Preset::Auto`.
+#[derive(Clone, Debug, Default)]
+pub struct Stats {
+    /// Fraction of pixels with alpha below 128.
+    pub transparency: f32,
+    /// Fraction of opaque pixels covered by the k most common exact colors.
+    pub top2: f32,
+    pub top8: f32,
+    pub top16: f32,
+    pub top64: f32,
+    /// Fraction of pixels with a strong luma gradient.
+    pub edge_density: f32,
+    /// Median absolute Laplacian of luma (8-bit units), a robust noise estimate.
+    pub noise: f32,
+}
+
+pub fn analyze(r: &Raster) -> Stats {
+    let (w, h) = (r.width, r.height);
+    let n = w * h;
+    let step = ((n as f64 / 262_144.0).sqrt().ceil() as usize).max(1);
+    let luma = |x: usize, y: usize| {
+        let c = r.rgb[y * w + x];
+        0.299 * c[0] as f32 + 0.587 * c[1] as f32 + 0.114 * c[2] as f32
+    };
+
+    let mut counts: HashMap<[u8; 3], u32> = HashMap::new();
+    let (mut sampled, mut transparent, mut edges) = (0u32, 0u32, 0u32);
+    let mut laplacians = Vec::new();
+    for y in (0..h).step_by(step) {
+        for x in (0..w).step_by(step) {
+            sampled += 1;
+            let i = y * w + x;
+            if !r.opaque[i] {
+                transparent += 1;
+                continue;
+            }
+            let c = r.rgb[i];
+            *counts.entry(c).or_default() += 1;
+            if x > 0 && y > 0 && x + 1 < w && y + 1 < h {
+                let gx = luma(x + 1, y) - luma(x - 1, y);
+                let gy = luma(x, y + 1) - luma(x, y - 1);
+                if gx.abs() + gy.abs() > 48.0 {
+                    edges += 1;
+                }
+                let lap = 4.0 * luma(x, y)
+                    - luma(x + 1, y)
+                    - luma(x - 1, y)
+                    - luma(x, y + 1)
+                    - luma(x, y - 1);
+                laplacians.push(lap.abs());
+            }
+        }
+    }
+    let opaque = (sampled - transparent).max(1) as f32;
+    let mut sorted: Vec<u32> = counts.into_values().collect();
+    sorted.sort_unstable_by(|a, b| b.cmp(a));
+    let top = |k: usize| sorted.iter().take(k).sum::<u32>() as f32 / opaque;
+    let noise = if laplacians.is_empty() {
+        0.0
+    } else {
+        let mid = laplacians.len() / 2;
+        *laplacians.select_nth_unstable_by(mid, f32::total_cmp).1
+    };
+    Stats {
+        transparency: transparent as f32 / sampled.max(1) as f32,
+        top2: top(2),
+        top8: top(8),
+        top16: top(16),
+        top64: top(64),
+        edge_density: edges as f32 / opaque,
+        noise,
+    }
+}
+
+pub fn choose_preset(s: &Stats) -> Preset {
+    if s.top2 >= 0.88 && s.top16 >= 0.95 {
+        Preset::Lineart
+    } else if s.top16 >= 0.9 {
+        // Few-color art cut out on transparency is almost always an icon or sticker.
+        if (s.top8 >= 0.96 && s.edge_density < 0.08) || s.transparency > 0.05 {
+            Preset::Icon
+        } else {
+            Preset::Cel
+        }
+    } else if s.noise >= 3.0 || s.top64 < 0.3 {
+        Preset::Photo
+    } else {
+        Preset::Shaded
+    }
+}
+
+/// Area-averages the image down so it fits `budget` pixels. Returns the factor that maps
+/// processing coordinates back to source coordinates (1.0 when untouched).
+pub fn fit_budget(r: Raster, budget: usize) -> (Raster, f32) {
+    let n = r.width * r.height;
+    if n <= budget {
+        return (r, 1.0);
+    }
+    let f = (n as f64 / budget as f64).sqrt();
+    let dw = ((r.width as f64 / f).round() as usize).max(1);
+    let dh = ((r.height as f64 / f).round() as usize).max(1);
+    let scale = r.width as f32 / dw as f32;
+    (area_resize(&r, dw, dh), scale)
+}
+
+/// Separable box-area resampling on premultiplied color, exact for fractional footprints.
+pub fn area_resize(r: &Raster, dw: usize, dh: usize) -> Raster {
+    let (sw, sh) = (r.width, r.height);
+    // Premultiplied RGBA in f32.
+    let src: Vec<[f32; 4]> = r
+        .rgb
+        .iter()
+        .zip(&r.opaque)
+        .map(|(c, &o)| {
+            if o {
+                [c[0] as f32, c[1] as f32, c[2] as f32, 1.0]
+            } else {
+                [0.0; 4]
+            }
+        })
+        .collect();
+    let weights = |s: usize, d: usize| -> Vec<Vec<(usize, f32)>> {
+        let ratio = s as f64 / d as f64;
+        (0..d)
+            .map(|i| {
+                let (a, b) = (i as f64 * ratio, (i + 1) as f64 * ratio);
+                let mut taps = Vec::new();
+                let mut k = a.floor() as usize;
+                while (k as f64) < b && k < s {
+                    let lo = a.max(k as f64);
+                    let hi = b.min(k as f64 + 1.0);
+                    if hi > lo {
+                        taps.push((k, ((hi - lo) / ratio) as f32));
+                    }
+                    k += 1;
+                }
+                taps
+            })
+            .collect()
+    };
+    let (wx, wy) = (weights(sw, dw), weights(sh, dh));
+    let mut horiz = vec![[0f32; 4]; dw * sh];
+    par::chunks_mut(&mut horiz, dw, |y, row| {
+        for (x, o) in row.iter_mut().enumerate() {
+            for &(k, t) in &wx[x] {
+                let p = src[y * sw + k];
+                for c in 0..4 {
+                    o[c] += p[c] * t;
+                }
+            }
+        }
+    });
+    let mut out = vec![[0f32; 4]; dw * dh];
+    par::chunks_mut(&mut out, dw, |y, row| {
+        for &(k, t) in &wy[y] {
+            for (x, o) in row.iter_mut().enumerate() {
+                let p = horiz[k * dw + x];
+                for c in 0..4 {
+                    o[c] += p[c] * t;
+                }
+            }
+        }
+    });
+    let mut rgb = Vec::with_capacity(dw * dh);
+    let mut opaque = Vec::with_capacity(dw * dh);
+    for p in out {
+        let a = p[3];
+        opaque.push(a >= 0.5);
+        let inv = if a > 1e-6 { 1.0 / a } else { 0.0 };
+        rgb.push([0, 1, 2].map(|c| (p[c] * inv).round().clamp(0.0, 255.0) as u8));
+    }
+    Raster {
+        width: dw,
+        height: dh,
+        rgb,
+        opaque,
+    }
+}
+
+/// Separable bilateral filter: smooths noise within flat areas without crossing color edges.
+pub fn bilateral(r: &mut Raster, sigma_s: f32, sigma_r: f32) {
+    let radius = (2.0 * sigma_s).ceil() as isize;
+    let spatial: Vec<f32> = (-radius..=radius)
+        .map(|d| (-(d * d) as f32 / (2.0 * sigma_s * sigma_s)).exp())
+        .collect();
+    let inv_r = 1.0 / (2.0 * sigma_r * sigma_r);
+    let (w, h) = (r.width, r.height);
+    let pass = |src: &[[u8; 3]], opaque: &[bool], horizontal: bool| -> Vec<[u8; 3]> {
+        let mut out = src.to_vec();
+        par::chunks_mut(&mut out, w, |y, row| {
+            for (x, o) in row.iter_mut().enumerate() {
+                let i = y * w + x;
+                if !opaque[i] {
+                    continue;
+                }
+                let c0 = src[i];
+                let mut acc = [0f32; 3];
+                let mut wsum = 0f32;
+                for d in -radius..=radius {
+                    let (xx, yy) = if horizontal {
+                        (x as isize + d, y as isize)
+                    } else {
+                        (x as isize, y as isize + d)
+                    };
+                    if xx < 0 || yy < 0 || xx >= w as isize || yy >= h as isize {
+                        continue;
+                    }
+                    let j = yy as usize * w + xx as usize;
+                    if !opaque[j] {
+                        continue;
+                    }
+                    let c = src[j];
+                    let dist2: f32 = (0..3).map(|k| (c[k] as f32 - c0[k] as f32).powi(2)).sum();
+                    let wt = spatial[(d + radius) as usize] * (-dist2 * inv_r).exp();
+                    for k in 0..3 {
+                        acc[k] += wt * c[k] as f32;
+                    }
+                    wsum += wt;
+                }
+                *o = acc.map(|v| (v / wsum).round().clamp(0.0, 255.0) as u8);
+            }
+        });
+        out
+    };
+    let tmp = pass(&r.rgb, &r.opaque, true);
+    r.rgb = pass(&tmp, &r.opaque, false);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raster(w: usize, h: usize, mut f: impl FnMut(usize, usize) -> [u8; 3]) -> Raster {
+        let mut rgb = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                rgb.push(f(x, y));
+            }
+        }
+        Raster {
+            width: w,
+            height: h,
+            rgb,
+            opaque: vec![true; w * h],
+        }
+    }
+
+    #[test]
+    fn flat_shapes_pick_icon_and_noise_picks_photo() {
+        let icon = raster(200, 200, |x, y| {
+            if (x / 50 + y / 50) % 2 == 0 {
+                [255, 255, 255]
+            } else {
+                [59, 130, 246]
+            }
+        });
+        let s = analyze(&icon);
+        assert!(s.noise < 0.01);
+        assert_eq!(choose_preset(&s), Preset::Lineart);
+        let three = raster(200, 200, |x, _| {
+            [[255, 255, 255], [59, 130, 246], [230, 57, 70]][x / 67]
+        });
+        assert_eq!(choose_preset(&analyze(&three)), Preset::Icon);
+        let mut seed = 7u32;
+        let noisy = raster(200, 200, |x, y| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let n = (seed >> 16) % 40;
+            [(x as u32 + n) as u8, (y as u32 + n) as u8, 128]
+        });
+        assert_eq!(choose_preset(&analyze(&noisy)), Preset::Photo);
+    }
+
+    #[test]
+    fn area_resize_preserves_mean_and_flat_colors() {
+        let r = raster(9, 9, |x, _| if x < 3 { [0, 0, 0] } else { [255, 255, 255] });
+        let small = area_resize(&r, 3, 3);
+        assert_eq!(small.rgb[0], [0, 0, 0]);
+        assert_eq!(small.rgb[2], [255, 255, 255]);
+        let (same, s) = fit_budget(r.clone(), 1000);
+        assert_eq!((same.width, s), (9, 1.0));
+        let (half, s) = fit_budget(raster(100, 50, |_, _| [10, 20, 30]), 1250);
+        assert_eq!((half.width, half.height, s), (50, 25, 2.0));
+        assert!(half.rgb.iter().all(|&c| c == [10, 20, 30]));
+    }
+
+    #[test]
+    fn bilateral_keeps_hard_edges() {
+        let mut r = raster(20, 20, |x, _| {
+            if x < 10 {
+                [20, 20, 20]
+            } else {
+                [230, 230, 230]
+            }
+        });
+        bilateral(&mut r, 1.5, 12.0);
+        assert_eq!(r.rgb[9], [20, 20, 20]);
+        assert_eq!(r.rgb[10], [230, 230, 230]);
+    }
+}

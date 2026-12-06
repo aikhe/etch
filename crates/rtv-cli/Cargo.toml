@@ -1,0 +1,18 @@
+[package]
+name = "rtv-cli"
+description = "Command-line front end for rtv"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "rtv"
+path = "src/main.rs"
+
+[dependencies]
+rtv = { path = "../rtv" }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+rayon = "1"

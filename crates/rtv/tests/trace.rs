@@ -1,0 +1,197 @@
+//! End-to-end traces of synthetic PNGs through the public API.
+
+use std::io::Cursor;
+
+use image::{ImageFormat, Rgba, RgbaImage};
+use rtv::{Background, Colors, Detail, Image, Layout, Options, Preset, trace};
+
+/// Encodes and decodes through PNG so the test exercises real file bytes.
+fn png_round_trip(img: &RgbaImage) -> Image {
+    let mut bytes = Vec::new();
+    img.write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
+        .unwrap();
+    let decoded = image::load_from_memory(&bytes).unwrap().to_rgba8();
+    let (w, h) = decoded.dimensions();
+    Image::new(w, h, decoded.into_raw()).unwrap()
+}
+
+/// A cream badge: a dark ring around a blue disc, with a red bar, on a white canvas.
+fn badge() -> Image {
+    let img = RgbaImage::from_fn(160, 120, |x, y| {
+        let (dx, dy) = (x as f32 - 70.0, y as f32 - 60.0);
+        let r = (dx * dx + dy * dy).sqrt();
+        let px = if (120..150).contains(&x) && (20..100).contains(&y) {
+            [230, 57, 70]
+        } else if r < 30.0 {
+            [59, 130, 246]
+        } else if r < 38.0 {
+            [30, 30, 46]
+        } else {
+            [255, 255, 255]
+        };
+        Rgba([px[0], px[1], px[2], 255])
+    });
+    png_round_trip(&img)
+}
+
+fn assert_well_formed(svg: &str) {
+    assert!(svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\""));
+    assert!(svg.trim_end().ends_with("</svg>"));
+    assert_eq!(svg.matches("<g ").count(), svg.matches("</g>").count());
+    for d in svg.split(" d=\"").skip(1) {
+        let d = &d[..d.find('"').unwrap()];
+        assert!(d.starts_with('M'), "{d}");
+        assert!(!d.contains("NaN") && !d.contains("inf"), "{d}");
+        assert!(
+            !d.contains("-0 ") && !d.contains("-0z"),
+            "negative zero in {d}"
+        );
+    }
+}
+
+#[test]
+fn both_layouts_produce_valid_grouped_svg() {
+    let img = badge();
+    for layout in [Layout::Stacked, Layout::Cutouts] {
+        let out = trace(
+            &img,
+            &Options {
+                preset: Preset::Icon,
+                layout,
+                ..Options::default()
+            },
+        );
+        assert_well_formed(&out.svg);
+        assert_eq!(out.stats.colors, 4, "{layout:?}");
+        for hex in ["1e1e2e", "3b82f6", "e63946"] {
+            assert!(
+                out.svg
+                    .contains(&format!("<g id=\"color-{hex}\" fill=\"#{hex}\">")),
+                "{layout:?} {hex}"
+            );
+        }
+        assert!(
+            out.svg
+                .contains(r##"<rect x="0" y="0" width="160" height="120" fill="#ffffff"/>"##)
+        );
+        assert_eq!(out.stats.paths, 3);
+    }
+}
+
+#[test]
+fn stacked_paints_back_to_front() {
+    let svg = trace(&badge(), &Options::default()).svg;
+    // The ring encloses the disc, so it must be painted first.
+    assert!(svg.find("color-1e1e2e").unwrap() < svg.find("color-3b82f6").unwrap());
+}
+
+#[test]
+fn trim_crops_to_visible_shapes() {
+    let out = trace(
+        &badge(),
+        &Options {
+            preset: Preset::Icon,
+            trim: true,
+            ..Options::default()
+        },
+    );
+    // Ring spans x 32..108, bar 120..150; y spans 20..100.
+    assert!(
+        out.svg.contains(r#"viewBox="32 20 118 80""#),
+        "{}",
+        &out.svg[..200]
+    );
+}
+
+#[test]
+fn background_modes() {
+    let opts = |background| Options {
+        preset: Preset::Icon,
+        background,
+        ..Options::default()
+    };
+    let removed = trace(&badge(), &opts(Background::Remove)).svg;
+    assert!(!removed.contains("<rect") && !removed.contains("color-ffffff"));
+    let kept = trace(&badge(), &opts(Background::Keep)).svg;
+    assert!(!kept.contains("<rect") && kept.contains("color-ffffff"));
+}
+
+#[test]
+fn transparent_canvas_needs_no_backdrop() {
+    let img = RgbaImage::from_fn(64, 64, |x, y| {
+        if (16..48).contains(&x) && (16..48).contains(&y) {
+            Rgba([42, 157, 143, 255])
+        } else {
+            Rgba([0, 0, 0, 0])
+        }
+    });
+    let out = trace(&png_round_trip(&img), &Options::default());
+    assert_well_formed(&out.svg);
+    assert!(!out.svg.contains("<rect"));
+    assert_eq!(out.stats.paths, 1);
+    // A square stays four straight lines with exact corners.
+    assert_eq!((out.stats.cubics, out.stats.lines), (0, 4));
+    assert!(out.svg.contains("M16 16") || out.svg.contains("M48 16") || out.svg.contains("M16 48"));
+}
+
+#[test]
+fn fixed_palette_and_detail_levels() {
+    let img = badge();
+    let fixed = trace(
+        &img,
+        &Options {
+            colors: Some(Colors::Fixed(vec![
+                [0, 0, 0],
+                [255, 255, 255],
+                [0, 0, 255],
+                [255, 0, 0],
+            ])),
+            ..Options::default()
+        },
+    );
+    assert_eq!(fixed.stats.colors, 4);
+    for hex in ["000000", "0000ff", "ff0000"] {
+        assert!(fixed.svg.contains(&format!("color-{hex}")), "{hex}");
+    }
+    let low = trace(
+        &img,
+        &Options {
+            detail: Some(Detail::Low),
+            ..Options::default()
+        },
+    );
+    let ultra = trace(
+        &img,
+        &Options {
+            detail: Some(Detail::Ultra),
+            ..Options::default()
+        },
+    );
+    assert!(low.stats.cubics + low.stats.lines <= ultra.stats.cubics + ultra.stats.lines);
+}
+
+#[test]
+fn downscaled_work_maps_back_to_source_coordinates() {
+    let big = RgbaImage::from_fn(3000, 1000, |x, _| {
+        if x < 1500 {
+            Rgba([20, 20, 20, 255])
+        } else {
+            Rgba([240, 240, 240, 255])
+        }
+    });
+    let out = trace(
+        &Image::new(3000, 1000, big.into_raw()).unwrap(),
+        &Options {
+            detail: Some(Detail::Low),
+            background: Background::Keep,
+            ..Options::default()
+        },
+    );
+    assert!(out.stats.work_size.0 < 3000);
+    assert!(out.svg.contains(r#"viewBox="0 0 3000 1000""#));
+    assert!(
+        out.svg.contains("M1500 ") || out.svg.contains(" 1500"),
+        "{}",
+        out.svg
+    );
+}
