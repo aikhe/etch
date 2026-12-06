@@ -6,7 +6,7 @@ use crate::color::hex;
 use crate::curves::{Curve, P, Seg, Shape, fit, offset_points, sharp_at};
 use crate::gradients::{Geometry, Gradient, rgb8};
 use crate::mesh::{Mesh, Ref};
-use crate::options::{Background, Layout, Seam};
+use crate::options::{Background, Layout, Seam, Sizing};
 use crate::par;
 use crate::primitives::Primitive;
 use crate::segment::{NONE, Segmentation};
@@ -711,8 +711,37 @@ impl Scene {
         }
     }
 
-    pub fn to_svg(&self, trim: bool) -> String {
-        let [vx, vy, vw, vh] = self.view_box(trim);
+    pub fn to_svg(&self, trim: bool, precision: u8, sizing: Sizing) -> String {
+        let [svx, svy, svw, svh] = self.view_box(trim);
+        let prec = precision.min(4);
+        let out_scale = match sizing {
+            Sizing::Source => 1.0f64,
+            Sizing::Scale(k) if k.is_finite() && k > 0.0 => k as f64,
+            Sizing::Width(w) if w.is_finite() && w > 0.0 => w as f64 / svw as f64,
+            _ => 1.0,
+        };
+        let fmt = SvgFmt::new(self.scale as f64 * out_scale, prec);
+        let (vx, vy, vw, vh) = if matches!(sizing, Sizing::Source) || out_scale == 1.0 {
+            (
+                svx.to_string(),
+                svy.to_string(),
+                svw.to_string(),
+                svh.to_string(),
+            )
+        } else {
+            let q_box = |v: f64| (v * fmt.factor).round() as i64;
+            let w_val = match sizing {
+                Sizing::Width(w) if w.is_finite() && w > 0.0 => w as f64,
+                _ => svw as f64 * out_scale,
+            };
+            let h_val = svh as f64 * out_scale;
+            (
+                fmt_fixed(q_box(svx as f64 * out_scale), prec),
+                fmt_fixed(q_box(svy as f64 * out_scale), prec),
+                fmt_fixed(q_box(w_val).max(1), prec),
+                fmt_fixed(q_box(h_val).max(1), prec),
+            )
+        };
         let mut out = String::with_capacity(4096);
         let _ = write!(
             out,
@@ -720,17 +749,11 @@ impl Scene {
         );
         out.push('\n');
         if !self.gradients.is_empty() {
-            out.push_str(
-                "<defs>
-",
-            );
+            out.push_str("<defs>\n");
             for (k, g) in self.gradients.iter().enumerate() {
-                self.write_gradient(&mut out, k, g);
+                write_gradient(&mut out, k, g, &fmt);
             }
-            out.push_str(
-                "</defs>
-",
-            );
+            out.push_str("</defs>\n");
         }
         if let Some(bg) = self.background {
             let _ = writeln!(
@@ -765,7 +788,7 @@ impl Scene {
             };
             for item in &layer.items {
                 if let Some(prim) = item.prim {
-                    self.write_primitive(&mut out, prim, &own);
+                    write_primitive(&mut out, prim, &own, &fmt);
                     continue;
                 }
                 out.push_str("<path ");
@@ -773,7 +796,7 @@ impl Scene {
                     let _ = write!(
                         out,
                         r#"fill="none" stroke="{fill}" stroke-width="{}" stroke-linecap="round" stroke-linejoin="round" "#,
-                        fmt_num((w * self.scale * 100.0).round() as i64)
+                        fmt_fixed(fmt.quant(w).max(1), fmt.precision)
                     );
                 } else {
                     if !own.is_empty() {
@@ -786,7 +809,7 @@ impl Scene {
                 }
                 out.push_str("d=\"");
                 for c in &item.subpaths {
-                    self.write_subpath(&mut out, c, item.stroke.is_none());
+                    write_subpath(&mut out, c, item.stroke.is_none(), &fmt);
                 }
                 out.push_str("\"/>\n");
             }
@@ -797,137 +820,168 @@ impl Scene {
         out.push_str("</svg>\n");
         out
     }
+}
 
-    /// Writes gradient `k` in user space (source pixels). Bounding-box units would hinge on
-    /// how a renderer measures cubic bounds (tight in browsers, control points in resvg).
-    fn write_gradient(&self, out: &mut String, k: usize, g: &Gradient) {
-        let n = |v: f32| fmt_num((v * self.scale * 100.0).round() as i64);
-        match g.geometry {
-            Geometry::Linear { from, to } => {
-                let _ = write!(
-                    out,
-                    r#"<linearGradient id="g{k}" gradientUnits="userSpaceOnUse" x1="{}" y1="{}" x2="{}" y2="{}">"#,
-                    n(from[0]),
-                    n(from[1]),
-                    n(to[0]),
-                    n(to[1])
-                );
-            }
-            Geometry::Radial {
-                center,
-                axes: [a, b],
-            } => {
-                // The unit circle maps onto the ellipse through gradientTransform.
-                let m = [a[0], a[1], b[0], b[1], center[0], center[1]];
-                let _ = write!(
-                    out,
-                    r#"<radialGradient id="g{k}" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="matrix({})">"#,
-                    m.map(n).join(" ")
-                );
-            }
+struct SvgFmt {
+    /// Work-space pixel to output SVG unit scale.
+    scale: f64,
+    /// `10^precision` fixed-point multiplier.
+    factor: f64,
+    precision: u8,
+}
+
+impl SvgFmt {
+    fn new(scale: f64, precision: u8) -> Self {
+        let precision = precision.min(4);
+        Self {
+            scale,
+            factor: 10u64.pow(precision as u32) as f64,
+            precision,
         }
-        for stop in &g.stops {
+    }
+
+    fn quant(&self, v: f32) -> i64 {
+        (v as f64 * self.scale * self.factor).round() as i64
+    }
+
+    fn point(&self, p: P) -> [i64; 2] {
+        [self.quant(p[0]), self.quant(p[1])]
+    }
+
+    fn num(&self, v: f32) -> String {
+        fmt_fixed(self.quant(v), self.precision)
+    }
+
+    fn push(&self, out: &mut String, units: i64) {
+        push_fixed(out, units, self.precision);
+    }
+}
+
+/// Writes gradient `k` in user space. Bounding-box units would hinge on how a renderer
+/// measures cubic bounds (tight in browsers, control points in resvg).
+fn write_gradient(out: &mut String, k: usize, g: &Gradient, fmt: &SvgFmt) {
+    let n = |v: f32| fmt.num(v);
+    match g.geometry {
+        Geometry::Linear { from, to } => {
             let _ = write!(
                 out,
-                r##"<stop offset="{}" stop-color="#{}"/>"##,
-                fmt_frac(stop.offset),
-                hex(rgb8(stop.color))
+                r#"<linearGradient id="g{k}" gradientUnits="userSpaceOnUse" x1="{}" y1="{}" x2="{}" y2="{}">"#,
+                n(from[0]),
+                n(from[1]),
+                n(to[0]),
+                n(to[1])
             );
         }
-        out.push_str(match g.geometry {
-            Geometry::Linear { .. } => {
-                "</linearGradient>
-"
-            }
-            Geometry::Radial { .. } => {
-                "</radialGradient>
-"
-            }
-        });
-    }
-
-    /// Writes a snapped shape as a native SVG element in source coordinates.
-    fn write_primitive(&self, out: &mut String, prim: Primitive, fill: &str) {
-        let n = |v: f32| fmt_num((v * self.scale * 100.0).round() as i64);
-        match prim {
-            Primitive::Ellipse { center, radius } if radius[0] == radius[1] => {
-                let _ = writeln!(
-                    out,
-                    r#"<circle cx="{}" cy="{}" r="{}"{fill}/>"#,
-                    n(center[0]),
-                    n(center[1]),
-                    n(radius[0])
-                );
-            }
-            Primitive::Ellipse { center, radius } => {
-                let _ = writeln!(
-                    out,
-                    r#"<ellipse cx="{}" cy="{}" rx="{}" ry="{}"{fill}/>"#,
-                    n(center[0]),
-                    n(center[1]),
-                    n(radius[0]),
-                    n(radius[1])
-                );
-            }
-            Primitive::Rect { min, max, r } => {
-                let _ = write!(
-                    out,
-                    r#"<rect x="{}" y="{}" width="{}" height="{}""#,
-                    n(min[0]),
-                    n(min[1]),
-                    n(max[0] - min[0]),
-                    n(max[1] - min[1])
-                );
-                if r > 0.0 {
-                    let _ = write!(out, r#" rx="{}""#, n(r));
-                }
-                out.push_str(fill);
-                out.push_str("/>\n");
-            }
+        Geometry::Radial {
+            center,
+            axes: [a, b],
+        } => {
+            // The unit circle maps onto the ellipse through gradientTransform.
+            let m = [a[0], a[1], b[0], b[1], center[0], center[1]];
+            let _ = write!(
+                out,
+                r#"<radialGradient id="g{k}" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="matrix({})">"#,
+                m.map(n).join(" ")
+            );
         }
     }
+    for stop in &g.stops {
+        let _ = write!(
+            out,
+            r##"<stop offset="{}" stop-color="#{}"/>"##,
+            fmt_frac(stop.offset),
+            hex(rgb8(stop.color))
+        );
+    }
+    out.push_str(match g.geometry {
+        Geometry::Linear { .. } => "</linearGradient>\n",
+        Geometry::Radial { .. } => "</radialGradient>\n",
+    });
+}
 
-    /// Writes one subpath with relative commands computed on rounded absolute coordinates,
-    /// so shared edges serialize identically and rounding never drifts.
-    fn write_subpath(&self, out: &mut String, c: &Curve, close: bool) {
-        let q = |p: P| -> [i64; 2] { p.map(|v| (v * self.scale * 100.0).round() as i64) };
-        let mut cur = q(c.start);
-        out.push('M');
-        push_num(out, cur[0]);
-        push_num(out, cur[1]);
-        let mut last_cmd = 'M';
-        for s in &c.segs {
-            match *s {
-                Seg::Line(p) => {
-                    let e = q(p);
-                    if e == cur {
-                        continue;
-                    }
-                    if last_cmd != 'l' {
-                        out.push('l');
-                        last_cmd = 'l';
-                    }
-                    push_num(out, e[0] - cur[0]);
-                    push_num(out, e[1] - cur[1]);
-                    cur = e;
-                }
-                Seg::Cubic(a, b, p) => {
-                    let (a, b, e) = (q(a), q(b), q(p));
-                    if last_cmd != 'c' {
-                        out.push('c');
-                        last_cmd = 'c';
-                    }
-                    for v in [a, b, e] {
-                        push_num(out, v[0] - cur[0]);
-                        push_num(out, v[1] - cur[1]);
-                    }
-                    cur = e;
+/// Writes a snapped shape as a native SVG element in output coordinates.
+fn write_primitive(out: &mut String, prim: Primitive, fill: &str, fmt: &SvgFmt) {
+    let n = |v: f32| fmt.num(v);
+    match prim {
+        Primitive::Ellipse { center, radius } if radius[0] == radius[1] => {
+            let _ = writeln!(
+                out,
+                r#"<circle cx="{}" cy="{}" r="{}"{fill}/>"#,
+                n(center[0]),
+                n(center[1]),
+                n(radius[0])
+            );
+        }
+        Primitive::Ellipse { center, radius } => {
+            let _ = writeln!(
+                out,
+                r#"<ellipse cx="{}" cy="{}" rx="{}" ry="{}"{fill}/>"#,
+                n(center[0]),
+                n(center[1]),
+                n(radius[0]),
+                n(radius[1])
+            );
+        }
+        Primitive::Rect { min, max, r } => {
+            let _ = write!(
+                out,
+                r#"<rect x="{}" y="{}" width="{}" height="{}""#,
+                n(min[0]),
+                n(min[1]),
+                n(max[0] - min[0]),
+                n(max[1] - min[1])
+            );
+            if r > 0.0 {
+                let ru = fmt.quant(r);
+                if ru > 0 {
+                    let _ = write!(out, r#" rx="{}""#, fmt_fixed(ru, fmt.precision));
                 }
             }
+            out.push_str(fill);
+            out.push_str("/>\n");
         }
-        if close {
-            out.push('z');
+    }
+}
+
+/// Writes one subpath with relative commands computed on rounded absolute coordinates,
+/// so shared edges serialize identically and rounding never drifts.
+fn write_subpath(out: &mut String, c: &Curve, close: bool, fmt: &SvgFmt) {
+    let mut cur = fmt.point(c.start);
+    out.push('M');
+    fmt.push(out, cur[0]);
+    fmt.push(out, cur[1]);
+    let mut last_cmd = 'M';
+    for s in &c.segs {
+        match *s {
+            Seg::Line(p) => {
+                let e = fmt.point(p);
+                if e == cur {
+                    continue;
+                }
+                if last_cmd != 'l' {
+                    out.push('l');
+                    last_cmd = 'l';
+                }
+                fmt.push(out, e[0] - cur[0]);
+                fmt.push(out, e[1] - cur[1]);
+                cur = e;
+            }
+            Seg::Cubic(a, b, p) => {
+                let (a, b, e) = (fmt.point(a), fmt.point(b), fmt.point(p));
+                if last_cmd != 'c' {
+                    out.push('c');
+                    last_cmd = 'c';
+                }
+                for v in [a, b, e] {
+                    fmt.push(out, v[0] - cur[0]);
+                    fmt.push(out, v[1] - cur[1]);
+                }
+                cur = e;
+            }
         }
+    }
+    if close {
+        out.push('z');
     }
 }
 
@@ -976,10 +1030,20 @@ fn paint_ref(p: Paint) -> String {
 
 /// Formats a unit-scale value with four decimals: `0.3125 -> .3125`, `1.0 -> 1`.
 fn fmt_frac(v: f32) -> String {
-    let t = (v as f64 * 10_000.0).round() as i64;
-    let neg = t < 0;
-    let a = t.unsigned_abs();
-    let (int, frac) = (a / 10_000, a % 10_000);
+    fmt_fixed((v as f64 * 10_000.0).round() as i64, 4)
+}
+
+/// Formats a fixed-point integer scaled by `10^precision` (`0..=4`) compactly:
+/// `fmt_fixed(1250, 2) -> "12.5"`, `fmt_fixed(-5, 2) -> "-.05"`, `fmt_fixed(0, 2) -> "0"`.
+pub fn fmt_fixed(v: i64, precision: u8) -> String {
+    let prec = precision.min(4) as usize;
+    if prec == 0 {
+        return v.to_string();
+    }
+    let scale = 10u64.pow(prec as u32);
+    let neg = v < 0;
+    let a = v.unsigned_abs();
+    let (int, frac) = (a / scale, a % scale);
     let mut s = String::new();
     if neg {
         s.push('-');
@@ -988,36 +1052,14 @@ fn fmt_frac(v: f32) -> String {
         let _ = write!(s, "{int}");
     }
     if frac > 0 {
-        let digits = format!("{frac:04}");
+        let digits = format!("{frac:0prec$}");
         let _ = write!(s, ".{}", digits.trim_end_matches('0'));
     }
     s
 }
 
-/// Formats hundredths compactly: `1250 -> 12.5`, `-5 -> -.05`, `0 -> 0`.
-pub fn fmt_num(h: i64) -> String {
-    let neg = h < 0;
-    let a = h.unsigned_abs();
-    let (int, frac) = (a / 100, a % 100);
-    let mut s = String::new();
-    if neg {
-        s.push('-');
-    }
-    if int > 0 || frac == 0 {
-        let _ = write!(s, "{int}");
-    }
-    if frac > 0 {
-        if frac % 10 == 0 {
-            let _ = write!(s, ".{}", frac / 10);
-        } else {
-            let _ = write!(s, ".{frac:02}");
-        }
-    }
-    s
-}
-
-fn push_num(out: &mut String, h: i64) {
-    let s = fmt_num(h);
+fn push_fixed(out: &mut String, units: i64, precision: u8) {
+    let s = fmt_fixed(units, precision);
     if !s.starts_with('-') && out.ends_with(|c: char| c.is_ascii_digit() || c == '.') {
         out.push(' ');
     }
@@ -1030,17 +1072,33 @@ mod tests {
 
     #[test]
     fn formats_numbers_compactly() {
-        assert_eq!(fmt_num(0), "0");
-        assert_eq!(fmt_num(-0), "0");
-        assert_eq!(fmt_num(1250), "12.5");
-        assert_eq!(fmt_num(1200), "12");
-        assert_eq!(fmt_num(5), ".05");
-        assert_eq!(fmt_num(-5), "-.05");
-        assert_eq!(fmt_num(-150), "-1.5");
+        assert_eq!(fmt_fixed(0, 2), "0");
+        assert_eq!(fmt_fixed(-0, 2), "0");
+        assert_eq!(fmt_fixed(1250, 2), "12.5");
+        assert_eq!(fmt_fixed(1200, 2), "12");
+        assert_eq!(fmt_fixed(5, 2), ".05");
+        assert_eq!(fmt_fixed(-5, 2), "-.05");
+        assert_eq!(fmt_fixed(-150, 2), "-1.5");
         let mut s = String::from("M");
         for v in [100, 50, -20, 1] {
-            push_num(&mut s, v);
+            push_fixed(&mut s, v, 2);
         }
         assert_eq!(s, "M1 .5-.2 .01");
+    }
+
+    #[test]
+    fn formats_all_precisions() {
+        assert_eq!(fmt_fixed(0, 0), "0");
+        assert_eq!(fmt_fixed(12, 0), "12");
+        assert_eq!(fmt_fixed(-7, 0), "-7");
+        assert_eq!(fmt_fixed(5, 1), ".5");
+        assert_eq!(fmt_fixed(-15, 1), "-1.5");
+        assert_eq!(fmt_fixed(120, 1), "12");
+        assert_eq!(fmt_fixed(5, 3), ".005");
+        assert_eq!(fmt_fixed(50, 3), ".05");
+        assert_eq!(fmt_fixed(1234, 3), "1.234");
+        assert_eq!(fmt_fixed(1, 4), ".0001");
+        assert_eq!(fmt_fixed(1250, 4), ".125");
+        assert_eq!(fmt_fixed(10_000, 4), "1");
     }
 }

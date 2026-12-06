@@ -30,11 +30,14 @@ Every boundary between two regions is found once on the pixel-corner lattice, sh
 
 ## CLI
 
+Accepts PNG, JPEG, WebP, BMP, GIF, and TIFF inputs and honors EXIF orientation automatically.
+
 ```powershell
 cargo build --release -p rtv-cli
 .\target\release\rtv.exe input.png                      # writes input.svg
 .\target\release\rtv.exe -p cel -d ultra -o out.svg input.png
 .\target\release\rtv.exe --layout cutouts --trim -o cutout.svg input.png
+.\target\release\rtv.exe --width 512 --precision 1 -o web.svg input.webp
 .\target\release\rtv.exe -c "#111827,#3b82f6,#fff" -o palette.svg input.png
 .\target\release\rtv.exe a.png b.png c.png -o out\     # traced in parallel
 ```
@@ -50,6 +53,9 @@ cargo build --release -p rtv-cli
 | `--layout` | `stacked` (default) or `cutouts` |
 | `--flat` | Solid fills only: no gradients, and no centerline strokes for line art |
 | `--trim` | Crop the viewBox to the exact bounds of the drawn shapes |
+| `--scale` | Multiply output SVG coordinates and viewBox by a positive factor |
+| `--width` | Scale output SVG proportionally to a target width in pixels (conflicts with `--scale`) |
+| `--precision` | Decimal places for SVG coordinates `0..=4` (default `2`) |
 | `--max-paths` | Region budget; small regions merge until it fits |
 | `-t, --timings` | Per-stage timings and stats on stderr |
 

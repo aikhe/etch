@@ -65,7 +65,19 @@ pub enum Seam {
     None,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+/// Output SVG coordinate sizing.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Sizing {
+    /// Source image pixel dimensions (1:1).
+    #[default]
+    Source,
+    /// Multiply output coordinates and viewBox by a positive factor.
+    Scale(f32),
+    /// Scale output coordinates and viewBox proportionally to a target width in pixels.
+    Width(f32),
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Options {
     pub preset: Preset,
     pub detail: Option<Detail>,
@@ -80,6 +92,29 @@ pub struct Options {
     pub trim: bool,
     pub max_paths: Option<usize>,
     pub seam: Seam,
+    /// Decimal places for SVG coordinates, strokes, and gradients (0..=4, default 2).
+    pub precision: u8,
+    /// Output SVG coordinate sizing.
+    pub sizing: Sizing,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            preset: Preset::default(),
+            detail: None,
+            colors: None,
+            smooth: None,
+            background: Background::default(),
+            layout: Layout::default(),
+            flat: false,
+            trim: false,
+            max_paths: None,
+            seam: Seam::default(),
+            precision: 2,
+            sizing: Sizing::default(),
+        }
+    }
 }
 
 /// Parse error for option strings.

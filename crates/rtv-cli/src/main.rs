@@ -1,11 +1,12 @@
-use std::io::Write;
+use std::io::{BufRead, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
+use image::{DynamicImage, ImageDecoder, ImageReader, metadata::Orientation};
 use rayon::prelude::*;
-use rtv::{Background, Colors, Detail, Image, Layout, Options, Preset, Seam};
+use rtv::{Background, Colors, Detail, Image, Layout, Options, Preset, Seam, Sizing};
 
 /// Trace raster images into SVG. Several inputs are traced in parallel.
 #[derive(Parser, Debug)]
@@ -50,6 +51,18 @@ struct Cli {
     #[arg(long)]
     trim: bool,
 
+    /// Scale output SVG coordinates and viewBox by a positive factor
+    #[arg(long, value_name = "FACTOR", value_parser = parse_positive, conflicts_with = "width")]
+    scale: Option<f32>,
+
+    /// Scale output SVG proportionally to this width in pixels
+    #[arg(long, value_name = "PX", value_parser = parse_positive, conflicts_with = "scale")]
+    width: Option<f32>,
+
+    /// Decimal places for SVG coordinates (0–4)
+    #[arg(long, default_value_t = 2, value_parser = parse_precision)]
+    precision: u8,
+
     /// Upper bound on traced regions; small regions merge until it fits
     #[arg(long)]
     max_paths: Option<usize>,
@@ -67,6 +80,20 @@ fn parse_unit(s: &str) -> Result<f32, String> {
     match s.parse::<f32>() {
         Ok(v) if (0.0..=1.0).contains(&v) => Ok(v),
         _ => Err(format!("`{s}` is not a number in 0..=1")),
+    }
+}
+
+fn parse_positive(s: &str) -> Result<f32, String> {
+    match s.parse::<f32>() {
+        Ok(v) if v.is_finite() && v > 0.0 => Ok(v),
+        _ => Err(format!("`{s}` must be a positive number")),
+    }
+}
+
+fn parse_precision(s: &str) -> Result<u8, String> {
+    match s.parse::<u8>() {
+        Ok(v) if v <= 4 => Ok(v),
+        _ => Err(format!("`{s}` must be an integer in 0..=4")),
     }
 }
 
@@ -98,12 +125,19 @@ fn targets(cli: &Cli) -> Result<Vec<Target>> {
     })
 }
 
+fn decode_reader<R: BufRead + Seek>(reader: ImageReader<R>) -> Result<Image> {
+    let mut decoder = reader.with_guessed_format()?.into_decoder()?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut img = DynamicImage::from_decoder(decoder)?;
+    img.apply_orientation(orientation);
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Ok(Image::new(w, h, rgba.into_raw())?)
+}
+
 fn load(path: &Path) -> Result<Image> {
-    let img = image::open(path)
-        .with_context(|| format!("reading {}", path.display()))?
-        .to_rgba8();
-    let (w, h) = img.dimensions();
-    Ok(Image::new(w, h, img.into_raw())?)
+    let reader = ImageReader::open(path).with_context(|| format!("reading {}", path.display()))?;
+    decode_reader(reader).with_context(|| format!("decoding {}", path.display()))
 }
 
 fn ms(d: Duration) -> String {
@@ -112,6 +146,11 @@ fn ms(d: Duration) -> String {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    let sizing = match (cli.scale, cli.width) {
+        (Some(k), None) => Sizing::Scale(k),
+        (None, Some(w)) => Sizing::Width(w),
+        _ => Sizing::Source,
+    };
     let options = Options {
         preset: cli.preset,
         detail: cli.detail,
@@ -123,6 +162,8 @@ fn main() -> Result<()> {
         trim: cli.trim,
         max_paths: cli.max_paths,
         seam: cli.seam,
+        precision: cli.precision,
+        sizing,
     };
     let targets = targets(&cli)?;
     let failures: Vec<String> = cli
@@ -171,5 +212,120 @@ fn main() -> Result<()> {
         Ok(())
     } else {
         bail!("{} of {} inputs failed", failures.len(), cli.inputs.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use image::{ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
+
+    use super::*;
+
+    #[test]
+    fn decodes_supported_formats() {
+        let src = RgbaImage::from_fn(12, 8, |x, y| {
+            if (x + y) % 2 == 0 {
+                Rgba([230, 57, 70, 255])
+            } else {
+                Rgba([59, 130, 246, 255])
+            }
+        });
+        let rgb = DynamicImage::ImageRgba8(src.clone()).to_rgb8();
+        for format in [
+            ImageFormat::Png,
+            ImageFormat::Jpeg,
+            ImageFormat::WebP,
+            ImageFormat::Bmp,
+            ImageFormat::Gif,
+            ImageFormat::Tiff,
+        ] {
+            let mut bytes = Vec::new();
+            if format == ImageFormat::Jpeg {
+                rgb.write_to(&mut Cursor::new(&mut bytes), format).unwrap();
+            } else {
+                src.write_to(&mut Cursor::new(&mut bytes), format).unwrap();
+            }
+            let img = decode_reader(ImageReader::new(Cursor::new(bytes)))
+                .unwrap_or_else(|e| panic!("failed to decode {format:?}: {e:#}"));
+            assert_eq!((img.width(), img.height()), (12, 8), "{format:?}");
+        }
+    }
+
+    #[test]
+    fn applies_exif_orientation() {
+        // 32x16 image: left half white, right half dark blue.
+        let src = RgbImage::from_fn(32, 16, |x, _| {
+            if x < 16 {
+                Rgb([255, 255, 255])
+            } else {
+                Rgb([20, 40, 120])
+            }
+        });
+        let mut jpeg = Vec::new();
+        src.write_to(&mut Cursor::new(&mut jpeg), ImageFormat::Jpeg)
+            .unwrap();
+        assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
+
+        // Minimal EXIF APP1 segment setting Orientation = 6 (90 deg clockwise).
+        #[rustfmt::skip]
+        let exif_app1: &[u8] = &[
+            0xFF, 0xE1,             // APP1 marker
+            0x00, 0x22,             // length = 34 bytes
+            b'E', b'x', b'i', b'f', 0x00, 0x00,
+            b'M', b'M',             // big-endian TIFF
+            0x00, 0x2A,             // TIFF magic
+            0x00, 0x00, 0x00, 0x08, // IFD0 offset = 8
+            0x00, 0x01,             // 1 entry
+            0x01, 0x12,             // tag: Orientation
+            0x00, 0x03,             // type: SHORT
+            0x00, 0x00, 0x00, 0x01, // count: 1
+            0x00, 0x06, 0x00, 0x00, // value: 6 (Rotate90 CW)
+            0x00, 0x00, 0x00, 0x00, // next IFD: 0
+        ];
+        let mut rotated = Vec::with_capacity(jpeg.len() + exif_app1.len());
+        rotated.extend_from_slice(&jpeg[..2]);
+        rotated.extend_from_slice(exif_app1);
+        rotated.extend_from_slice(&jpeg[2..]);
+
+        let img = decode_reader(ImageReader::new(Cursor::new(rotated))).unwrap();
+        assert_eq!((img.width(), img.height()), (16, 32));
+
+        // After 90 deg CW rotation, the dark right half becomes the bottom half (y >= 16).
+        let out = rtv::trace(
+            &img,
+            &Options {
+                preset: Preset::Icon,
+                background: Background::Remove,
+                trim: true,
+                ..Options::default()
+            },
+        );
+        assert!(
+            out.svg.contains(r#"viewBox="0 16 16 16""#)
+                || out.svg.contains(r#"viewBox="0 15 16 17""#),
+            "{}",
+            &out.svg[..out.svg.len().min(200)]
+        );
+    }
+
+    #[test]
+    fn cli_sizing_and_precision_validation() {
+        let cli =
+            Cli::try_parse_from(["rtv", "--scale", "2.5", "--precision", "1", "a.png"]).unwrap();
+        assert_eq!(cli.scale, Some(2.5));
+        assert_eq!(cli.width, None);
+        assert_eq!(cli.precision, 1);
+
+        let cli = Cli::try_parse_from(["rtv", "--width", "512", "a.png"]).unwrap();
+        assert_eq!(cli.scale, None);
+        assert_eq!(cli.width, Some(512.0));
+        assert_eq!(cli.precision, 2);
+
+        assert!(Cli::try_parse_from(["rtv", "--scale", "2", "--width", "512", "a.png"]).is_err());
+        assert!(Cli::try_parse_from(["rtv", "--scale", "0", "a.png"]).is_err());
+        assert!(Cli::try_parse_from(["rtv", "--width", "-10", "a.png"]).is_err());
+        assert!(Cli::try_parse_from(["rtv", "--precision", "5", "a.png"]).is_err());
     }
 }

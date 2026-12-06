@@ -27,7 +27,7 @@ mod svg;
 use std::fmt;
 use std::time::{Duration, Instant};
 
-pub use options::{Background, Colors, Detail, Layout, Options, ParseError, Preset, Seam};
+pub use options::{Background, Colors, Detail, Layout, Options, ParseError, Preset, Seam, Sizing};
 
 /// An 8-bit straight-alpha RGBA image.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,7 +123,7 @@ impl Timer {
 /// Traces `image` into an SVG document.
 pub fn trace(image: &Image, options: &Options) -> Trace {
     let (scene, mut stats, mut timer) = build(image, options);
-    let svg = scene.to_svg(options.trim);
+    let svg = scene.to_svg(options.trim, options.precision, options.sizing);
     timer.lap("svg");
     stats.paths = scene.path_count();
     stats.gradients = scene.gradients.len();

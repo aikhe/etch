@@ -3,7 +3,7 @@
 use std::io::Cursor;
 
 use image::{ImageFormat, Rgba, RgbaImage};
-use rtv::{Background, Colors, Detail, Image, Layout, Options, Preset, trace};
+use rtv::{Background, Colors, Detail, Image, Layout, Options, Preset, Sizing, trace};
 
 /// Encodes and decodes through PNG so the test exercises real file bytes.
 fn png_round_trip(img: &RgbaImage) -> Image {
@@ -204,5 +204,98 @@ fn downscaled_work_maps_back_to_source_coordinates() {
         out.svg.contains("M1500 ") || out.svg.contains(" 1500"),
         "{}",
         out.svg
+    );
+}
+
+#[test]
+fn precision_controls_decimals_and_size() {
+    let img = badge();
+    let run = |precision| {
+        let out = trace(
+            &img,
+            &Options {
+                preset: Preset::Icon,
+                precision,
+                ..Options::default()
+            },
+        );
+        assert_well_formed(&out.svg);
+        out.svg
+    };
+    let p0 = run(0);
+    let p1 = run(1);
+    let p2 = run(2);
+    let p3 = run(3);
+    let p4 = run(4);
+    for d in p0.split(" d=\"").skip(1) {
+        let d = &d[..d.find('"').unwrap()];
+        assert!(!d.contains('.'), "unexpected decimal at precision 0: {d}");
+    }
+    assert!(p0.len() < p1.len(), "p0={} p1={}", p0.len(), p1.len());
+    assert!(p1.len() < p2.len(), "p1={} p2={}", p1.len(), p2.len());
+    assert!(p2.len() <= p3.len() && p3.len() <= p4.len());
+}
+
+#[test]
+fn sizing_scale_and_width_with_trim() {
+    let img = badge();
+
+    let half = trace(
+        &img,
+        &Options {
+            preset: Preset::Icon,
+            sizing: Sizing::Scale(0.5),
+            ..Options::default()
+        },
+    );
+    assert_well_formed(&half.svg);
+    assert!(
+        half.svg
+            .contains(r#"width="80" height="60" viewBox="0 0 80 60""#),
+        "{}",
+        &half.svg[..200]
+    );
+    assert!(
+        half.svg
+            .contains(r##"<rect x="0" y="0" width="80" height="60" fill="#ffffff"/>"##)
+    );
+
+    let wide = trace(
+        &img,
+        &Options {
+            preset: Preset::Icon,
+            sizing: Sizing::Width(320.0),
+            ..Options::default()
+        },
+    );
+    assert_well_formed(&wide.svg);
+    assert!(
+        wide.svg
+            .contains(r#"width="320" height="240" viewBox="0 0 320 240""#),
+        "{}",
+        &wide.svg[..200]
+    );
+    assert!(
+        wide.svg
+            .contains(r##"<rect x="0" y="0" width="320" height="240" fill="#ffffff"/>"##)
+    );
+
+    // Trimmed source box is `32 20 118 80`, so width 236 is an exact 2x scale.
+    let trimmed = trace(
+        &img,
+        &Options {
+            preset: Preset::Icon,
+            trim: true,
+            sizing: Sizing::Width(236.0),
+            ..Options::default()
+        },
+    );
+    assert_well_formed(&trimmed.svg);
+    assert!(
+        trimmed
+            .svg
+            .contains(r#"width="236" height="160" viewBox="64 40 236 160""#),
+        "{}",
+        &trimmed.svg[..200]
     );
 }
