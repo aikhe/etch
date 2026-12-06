@@ -138,8 +138,29 @@ const GROUP_RATIO: f64 = 0.5;
 const PAIR_RATIO: f64 = 0.7;
 /// Pixels sampled for a pair check.
 const PAIR_SAMPLES: usize = 512;
+/// Flat error above the noise floor, as a multiple of the floor, at which merge tests take
+/// their full ratios; below it they relax in proportion.
+const GRAIN_SIGNAL: f64 = 0.5;
+/// A passing core drops members whose error above the grain exceeds this multiple of their
+/// flat error above it.
+const MISFIT: f64 = 2.0;
+/// Fits a group's core search runs before the group splits.
+const CORE_PASSES: usize = 3;
 /// Fits one linked group may spend on splitting before its remaining parts stay flat.
 const GROUP_FITS: u32 = 24;
+/// Huber reweighting of fitted stops: the outlier cut in robust standard deviations, the
+/// smallest squared error (sRGB², summed) that counts as an outlier, the share of a fit's
+/// error its outliers' excess must carry to be worth a refit, and the pixels probed for that.
+const HUBER: f32 = 3.0;
+const MIN_OUTLIER: f32 = 300.0;
+const ROBUST_SHARE: f64 = 0.1;
+const ROBUST_PROBE: usize = 1024;
+/// Failed fits after which a passing core stops widening.
+const GROW_MISSES: usize = 3;
+/// A neighbor is worth a widening fit when the core's gradient misses its pixels by at most
+/// this factor of its flat error (floored at `EXPLAINED` per pixel); pixels sampled for that.
+const SCREEN: f64 = 4.0;
+const SCREEN_SAMPLES: usize = 256;
 /// Sample cap for the color slopes that locate radial centers.
 const SLOPE_SAMPLES: usize = 512;
 /// Single-region upgrade: minimum area, required error ratio, and per-pixel gain (sRGB²).
@@ -232,13 +253,31 @@ pub fn apply(
         let (a, b, _) = candidates[k];
         let g = ctx.gather(&[a, b], PAIR_SAMPLES);
         let f = fit(&g.px, &sm, &[a.min(b), a.max(b)])?;
-        g.beats(f.sse, PAIR_RATIO).then(|| {
+        g.links(f.sse).then(|| {
             let gain = (g.flat - g.floor).max(1.0) / (f.sse - g.floor).max(1.0);
             (a, b, gain as f32)
         })
     });
     let links: Vec<Link> = checked.into_iter().flatten().collect();
     let groups = linked_groups(seg.regions.len(), &links);
+    // Soft borders that failed their pair check still guide a passing core to unlinked regions:
+    // a band whose own pair fit drowns in a neighbor's outliers can join a gradient that
+    // already explains that neighbor.
+    let mut free = vec![true; seg.regions.len()];
+    for (rs, _) in &groups {
+        for &r in rs {
+            free[r as usize] = false;
+        }
+    }
+    let ctx = Ctx {
+        loose: candidates
+            .iter()
+            .copied()
+            .filter(|&(a, b, _)| free[a as usize] || free[b as usize])
+            .collect(),
+        free,
+        ..ctx
+    };
     let settled: Vec<Vec<(Vec<u32>, Gradient)>> = par::map_range(groups.len(), |g| {
         let (regions, edges) = &groups[g];
         let mut out = Vec::new();
@@ -247,9 +286,17 @@ pub fn apply(
         out
     });
     let mut owner: Vec<u32> = (0..seg.regions.len() as u32).collect();
+    let mut claimed = vec![false; seg.regions.len()];
     let mut fills: Vec<Option<Gradient>> = vec![None; seg.regions.len()];
     for (group, gradient) in settled.into_iter().flatten() {
-        let head = group[0];
+        // Groups settle in parallel, so two may take the same unlinked region; the first keeps it.
+        let group: Vec<u32> = group
+            .into_iter()
+            .filter(|&r| !std::mem::replace(&mut claimed[r as usize], true))
+            .collect();
+        let Some(&head) = group.first() else {
+            continue;
+        };
         for &r in &group {
             owner[r as usize] = head;
         }
@@ -291,6 +338,9 @@ struct Ctx<'a> {
     members: &'a Members,
     sm: &'a Samples<'a>,
     paint: Vec<[f32; 3]>,
+    /// Soft borders that touch a region in no linked group, and which regions those are.
+    loose: Vec<Link>,
+    free: Vec<bool>,
 }
 
 impl<'a> Ctx<'a> {
@@ -305,7 +355,13 @@ impl<'a> Ctx<'a> {
             .iter()
             .map(|r| palette[r.label as usize].map(f32::from))
             .collect();
-        Self { members, sm, paint }
+        Self {
+            members,
+            sm,
+            paint,
+            loose: Vec::new(),
+            free: Vec::new(),
+        }
     }
 
     /// Evenly spread sample pixels of the regions, and their squared error as flat fills.
@@ -344,6 +400,24 @@ impl Gathered {
     fn beats(&self, sse: f64, ratio: f64) -> bool {
         let excess = |e: f64| (e - self.floor).max(0.0);
         excess(sse) <= ratio * excess(self.flat).max(1e-9 * self.px.len() as f64)
+    }
+
+    /// `relaxed` at the pair ratio, for a link between two bands.
+    fn links(&self, sse: f64) -> bool {
+        self.relaxed(sse, PAIR_RATIO)
+    }
+
+    /// `beats` with `ratio` relaxed for faint bands. Bands whose flat error barely rises above
+    /// the grain are steps of a smooth field cut by noise, where the excess is a small difference
+    /// of large sums; there the cut eases toward merely not losing to the flat bands.
+    fn relaxed(&self, sse: f64, ratio: f64) -> bool {
+        let signal = (self.flat - self.floor).max(0.0);
+        let clear = if self.floor > 0.0 {
+            (signal / (GRAIN_SIGNAL * self.floor)).min(1.0)
+        } else {
+            1.0
+        };
+        self.beats(sse, 1.0 - (1.0 - ratio) * clear)
     }
 }
 
@@ -498,7 +572,7 @@ fn settle(
     let index = |r: u32| regions.binary_search(&r).expect("group member");
     let all_px = ctx.gather(&regions, SAMPLES).px;
     let mut core = regions.clone();
-    for _ in 0..3 {
+    for pass in 0..CORE_PASSES {
         if *budget == 0 {
             return;
         }
@@ -507,7 +581,12 @@ fn settle(
         let Some(f) = fit(&g.px, ctx.sm, &core) else {
             break;
         };
-        if g.beats(f.sse, GROUP_RATIO) {
+        if g.relaxed(f.sse, GROUP_RATIO) {
+            let mut f = robust(f, &points(&g.px, ctx.sm));
+            if let Some((pruned, pf)) = prune(&core, &f, &g.px, &regions, &links, ctx) {
+                (core, f) = (pruned, pf);
+            }
+            grow(&mut core, &mut f, &links, ctx);
             let mut group = core.clone();
             // The largest member first: it keeps its id and lends its label to the union.
             group.sort_by_key(|&r| std::cmp::Reverse(ctx.members.of(r).len()));
@@ -526,6 +605,12 @@ fn settle(
             }
             return;
         }
+        // The last pass has no next core to pick.
+        if pass + 1 == CORE_PASSES {
+            break;
+        }
+        // Outliers caught in a few members would tilt the fit that judges every member.
+        let f = robust(f, &points(&g.px, ctx.sm));
         // Each member's error under this fit against its own flat band, over the whole group.
         let mut err = vec![[0f64; 5]; regions.len()];
         for &i in &all_px {
@@ -589,6 +674,132 @@ fn settle(
     }
     for (rs, ls) in components(&regions, &links, |r| side[index(r)]) {
         settle(rs, ls, ctx, budget, out);
+    }
+}
+
+/// A passing core without the members its gradient clearly misses (a faint wisp a noisy group
+/// swept up), refit, when what remains still passes.
+fn prune(
+    core: &[u32],
+    f: &Fit,
+    px: &[u32],
+    regions: &[u32],
+    links: &[Link],
+    ctx: &Ctx,
+) -> Option<(Vec<u32>, Fit)> {
+    // Per member: gradient error, flat error, samples, grain sum, grain samples.
+    let mut err = vec![[0f64; 5]; core.len()];
+    for &i in px {
+        let k = core
+            .binary_search(&ctx.sm.region[i as usize])
+            .expect("core member");
+        let c = ctx.sm.color(i);
+        err[k][0] += sq_dist(c, f.gradient.color_at(ctx.sm.pos(i)));
+        err[k][1] += sq_dist(c, ctx.paint[core[k] as usize]);
+        err[k][2] += 1.0;
+        if let Some(d) = ctx.sm.grain(i) {
+            err[k][3] += d;
+            err[k][4] += 1.0;
+        }
+    }
+    let keep = |r: u32| {
+        core.binary_search(&r).is_ok_and(|k| {
+            let e = err[k];
+            let floor = e[3] / e[4].max(1.0) * e[2];
+            (e[0] - floor).max(0.0) <= MISFIT * (e[1] - floor).max(EXPLAINED * e[2])
+        })
+    };
+    if core.iter().all(|&r| keep(r)) {
+        return None;
+    }
+    let next = components(regions, links, |r| usize::from(keep(r)))
+        .into_iter()
+        .filter(|(rs, _)| keep(rs[0]))
+        .max_by_key(|(rs, _)| rs.iter().map(|&r| ctx.members.of(r).len()).sum::<usize>())?
+        .0;
+    if next.len() < 2 {
+        return None;
+    }
+    let g = ctx.gather(&next, SAMPLES);
+    let refit = fit(&g.px, ctx.sm, &next)?;
+    g.relaxed(refit.sse, GROUP_RATIO)
+        .then(|| (next, robust(refit, &points(&g.px, ctx.sm))))
+}
+
+/// Widens a passing core with the members its first fit left out, and with soft neighbors in
+/// no linked group. A polluted group fit can exclude bands that belong to the core's gradient
+/// (often ones past its end, where a pad reads wrong), so each neighbor, largest first, joins
+/// when one gradient over core and neighbor leaves no more error on the same pixels than the
+/// core's gradient plus the neighbor's flat band. Neighbors the core's gradient misses by far
+/// (another object) are passed over without a fit.
+fn grow(core: &mut Vec<u32>, f: &mut Fit, links: &[Link], ctx: &Ctx) {
+    let mut rejected: Vec<u32> = Vec::new();
+    let mut misses = 0;
+    while misses < GROW_MISSES {
+        let inside = |r: u32| core.binary_search(&r).is_ok();
+        let across = |&(a, b, _): &Link| match (inside(a), inside(b)) {
+            (true, false) => Some(b),
+            (false, true) => Some(a),
+            _ => None,
+        };
+        let loose = ctx
+            .loose
+            .iter()
+            .filter_map(across)
+            .filter(|&r| ctx.free[r as usize]);
+        let Some(next) = links
+            .iter()
+            .filter_map(across)
+            .chain(loose)
+            .filter(|r| !rejected.contains(r))
+            .max_by_key(|&r| (ctx.members.of(r).len(), r))
+        else {
+            return;
+        };
+        let own = ctx.members.of(next);
+        let (mut near, mut flat) = (0f64, 0f64);
+        for &i in own.iter().step_by(own.len().div_ceil(SCREEN_SAMPLES)) {
+            let c = ctx.sm.color(i);
+            near += sq_dist(c, f.gradient.color_at(ctx.sm.pos(i)));
+            flat += sq_dist(c, ctx.paint[next as usize]).max(EXPLAINED);
+        }
+        if near > SCREEN * flat {
+            rejected.push(next);
+            continue;
+        }
+        let mut union = core.clone();
+        union.insert(union.partition_point(|&r| r < next), next);
+        let g = ctx.gather(&union, SAMPLES);
+        let Some(joined) = restop(f.gradient.geometry, &points(&g.px, ctx.sm)) else {
+            rejected.push(next);
+            misses += 1;
+            continue;
+        };
+        // Error change in pixels: the core from its samples, scaled by their stride, and the
+        // neighbor from its own denser samples, since a small one gets few in the union.
+        let change = |i: u32, before: [f32; 3]| {
+            let c = ctx.sm.color(i);
+            sq_dist(c, joined.gradient.color_at(ctx.sm.pos(i))) - sq_dist(c, before)
+        };
+        let total: usize = union.iter().map(|&r| ctx.members.of(r).len()).sum();
+        let core_change: f64 =
+            g.px.iter()
+                .filter(|&&i| ctx.sm.region[i as usize] != next)
+                .map(|&i| change(i, f.gradient.color_at(ctx.sm.pos(i))))
+                .sum();
+        let step = own.len().div_ceil(SAMPLES).max(1);
+        let own_change: f64 = own
+            .iter()
+            .step_by(step)
+            .map(|&i| change(i, ctx.paint[next as usize]))
+            .sum();
+        if core_change * total.div_ceil(SAMPLES).max(1) as f64 + own_change * step as f64 <= 0.0 {
+            *core = union;
+            *f = joined;
+        } else {
+            rejected.push(next);
+            misses += 1;
+        }
     }
 }
 
@@ -675,13 +886,7 @@ fn fit(px: &[u32], sm: &Samples, regions: &[u32]) -> Option<Fit> {
     if px.len() < 8 {
         return None;
     }
-    let pts: Vec<Pt> = px
-        .iter()
-        .map(|&i| Pt {
-            p: sm.pos(i),
-            c: sm.color(i),
-        })
-        .collect();
+    let pts = points(px, sm);
     let mut cands: Vec<Geometry> = linear_axis(&pts).into_iter().collect();
     cands.extend(radial_axes(&pts));
     cands.extend(radial_from_slopes(px, sm, regions, &pts));
@@ -694,18 +899,93 @@ fn fit(px: &[u32], sm: &Samples, regions: &[u32]) -> Option<Fit> {
             (0..n).map(f).collect()
         }
     };
-    let mut ranked: Vec<Fit> = each(cands.len(), &|k| profile(cands[k], &pts, 2))
+    let mut ranked: Vec<Fit> = each(cands.len(), &|k| profile(cands[k], &pts, 2, None))
         .into_iter()
         .flatten()
         .collect();
     ranked.sort_by(|a, b| a.sse.total_cmp(&b.sse));
     ranked.truncate(2);
     each(ranked.len(), &|k| {
-        profile(ranked[k].gradient.geometry, &pts, MAX_STOPS)
+        profile(ranked[k].gradient.geometry, &pts, MAX_STOPS, None)
     })
     .into_iter()
     .flatten()
     .min_by(|a, b| a.sse.total_cmp(&b.sse))
+}
+
+fn points(px: &[u32], sm: &Samples) -> Vec<Pt> {
+    px.iter()
+        .map(|&i| Pt {
+            p: sm.pos(i),
+            c: sm.color(i),
+        })
+        .collect()
+}
+
+/// Robust stops along a known geometry, stretched so all of `pts` fall in `t` 0..=1 (the range
+/// SVG stop offsets cover).
+fn restop(geometry: Geometry, pts: &[Pt]) -> Option<Fit> {
+    let (lo, hi) = pts
+        .iter()
+        .map(|s| geometry.t(s.p))
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), t| {
+            (a.min(t), b.max(t))
+        });
+    let geometry = match geometry {
+        Geometry::Linear { from, to } => {
+            let at = |t: f32| [0, 1].map(|k| from[k] + (to[k] - from[k]) * t);
+            Geometry::Linear {
+                from: at(lo),
+                to: at(hi),
+            }
+        }
+        Geometry::Radial { center, axes } => {
+            let s = hi.max(1.0);
+            Geometry::Radial {
+                center,
+                axes: axes.map(|a| [a[0] * s, a[1] * s]),
+            }
+        }
+    };
+    profile(geometry, pts, MAX_STOPS, None).map(|f| robust(f, pts))
+}
+
+/// Huber reweighting of a fit's stops: pixels far off it (a neighbor's halo or highlight caught
+/// in a member) lose weight, so they cannot claim a stop the bulk of the pixels needs. The
+/// returned error stays the plain squared error over every pixel.
+fn robust(best: Fit, pts: &[Pt]) -> Fit {
+    let miss = |s: &Pt| sq_dist(s.c, best.gradient.color_at(s.p)) as f32;
+    // A strided probe decides whether outliers matter; most fits keep their stops.
+    let probe: Vec<f32> = pts
+        .iter()
+        .step_by(pts.len().div_ceil(ROBUST_PROBE))
+        .map(miss)
+        .collect();
+    let mut sorted = probe.clone();
+    let median = *sorted
+        .select_nth_unstable_by(probe.len() / 2, f32::total_cmp)
+        .1;
+    let limit = (HUBER * HUBER * median).max(MIN_OUTLIER);
+    // Outliers carrying little of the error cannot pull a stop far.
+    let excess: f64 = probe.iter().map(|&e| (e - limit).max(0.0) as f64).sum();
+    let total: f64 = probe.iter().map(|&e| e as f64).sum();
+    if excess <= ROBUST_SHARE * total {
+        return best;
+    }
+    let wts: Vec<f32> = pts
+        .iter()
+        .map(|s| (limit / miss(s)).sqrt().min(1.0))
+        .collect();
+    let Some(f) = profile(best.gradient.geometry, pts, MAX_STOPS, Some(&wts)) else {
+        return best;
+    };
+    Fit {
+        sse: pts
+            .iter()
+            .map(|s| sq_dist(s.c, f.gradient.color_at(s.p)))
+            .sum(),
+        gradient: f.gradient,
+    }
 }
 
 /// Linear axis along the principal direction of the least-squares color slope.
@@ -1079,8 +1359,8 @@ impl std::ops::Sub for Moments {
 }
 
 /// Fits piecewise-linear stops along `g` over the pixels' parameter range, choosing 2 up to
-/// `max_stops` stops.
-fn profile(g: Geometry, pts: &[Pt], max_stops: usize) -> Option<Fit> {
+/// `max_stops` stops, with optional per-pixel weights. The error is the weighted one.
+fn profile(g: Geometry, pts: &[Pt], max_stops: usize, wts: Option<&[f32]>) -> Option<Fit> {
     let ts: Vec<f32> = pts.iter().map(|s| g.t(s.p)).collect();
     let (lo, hi) = ts
         .iter()
@@ -1101,18 +1381,18 @@ fn profile(g: Geometry, pts: &[Pt], max_stops: usize) -> Option<Fit> {
     let range = hi - lo;
     let mut bins = [Moments::default(); BINS];
     let mut total_cc = 0f64;
-    for (s, &t) in pts.iter().zip(&ts) {
+    for (i, (s, &t)) in pts.iter().zip(&ts).enumerate() {
         let u = ((t - lo) / range).clamp(0.0, 1.0) as f64;
+        let w = wts.map_or(1.0, |w| w[i] as f64);
         let b = &mut bins[((u * BINS as f64) as usize).min(BINS - 1)];
-        let c = s.c;
-        b.n += 1.0;
-        b.u += u;
-        b.uu += u * u;
-        for (k, &ck) in c.iter().enumerate() {
+        b.n += w;
+        b.u += w * u;
+        b.uu += w * u * u;
+        for (k, &ck) in s.c.iter().enumerate() {
             let ck = ck as f64;
-            b.c[k] += ck;
-            b.uc[k] += u * ck;
-            total_cc += ck * ck;
+            b.c[k] += w * ck;
+            b.uc[k] += w * u * ck;
+            total_cc += w * ck * ck;
         }
     }
     let mut prefix = vec![Moments::default(); BINS + 1];
@@ -1369,6 +1649,51 @@ mod tests {
             fills[0].as_ref().map(|g| g.geometry),
             Some(Geometry::Linear { .. })
         ));
+    }
+
+    #[test]
+    fn grain_relaxes_only_faint_band_links() {
+        // 100 pixels with a grain floor of 80 per pixel. The pair fit leaves 90% of the flat
+        // excess: too little gain for a clear step, enough when that excess is a sliver of grain.
+        let n = 100.0;
+        let pair = |signal: f64| Gathered {
+            px: vec![0; 100],
+            flat: n * (80.0 + signal),
+            floor: n * 80.0,
+        };
+        let faint = pair(10.0);
+        assert!(!faint.beats(faint.floor + 0.9 * n * 10.0, PAIR_RATIO));
+        assert!(faint.links(faint.floor + 0.9 * n * 10.0));
+        let clear = pair(200.0);
+        assert!(!clear.links(clear.floor + 0.9 * n * 200.0));
+        assert!(clear.links(clear.floor + 0.5 * n * 200.0));
+    }
+
+    #[test]
+    fn robust_refit_ignores_a_small_bright_blob() {
+        // A horizontal ramp with a white square on 3% of it, which pulls a least-squares fit.
+        let (a, b) = ([30.0, 60.0, 150.0], [200.0, 120.0, 60.0]);
+        let ramp = |x: f32| mix(a, b, x / 100.0);
+        let blob = |x: f32, y: f32| (70.0..84.0).contains(&x) && (20.0..34.0).contains(&y);
+        let r = raster(100, 60, |x, y| if blob(x, y) { [255; 3] } else { ramp(x) });
+        let px: Vec<u32> = (0..6000).collect();
+        let region = vec![0u32; px.len()];
+        let sm = Samples {
+            w: 100,
+            rgb: &r.rgb,
+            region: &region,
+        };
+        let pts = points(&px, &sm);
+        let plain = fit(&px, &sm, &[0]).expect("fit");
+        let ramp_error = |f: &Fit| -> f64 {
+            pts.iter()
+                .filter(|s| !blob(s.p[0], s.p[1]))
+                .map(|s| sq_dist(ramp(s.p[0]).map(f32::from), f.gradient.color_at(s.p)))
+                .sum()
+        };
+        let before = ramp_error(&plain);
+        let after = ramp_error(&robust(plain, &pts));
+        assert!(after < 0.5 * before, "{after} vs {before}");
     }
 
     #[test]
