@@ -57,6 +57,12 @@ impl Stats {
     pub fn noisy_flat(&self) -> bool {
         self.blockiness > 1.25 && self.coarse_top16 >= 0.85 && self.top16 < 0.9
     }
+
+    /// Flat fills spread over many near-identical shades (e.g. resampled or AI-drawn cel art):
+    /// few colors once binned, with no grain inside the fills.
+    pub fn flat_shades(&self) -> bool {
+        self.coarse_top16 >= 0.95 && self.noise < 1.5
+    }
 }
 
 pub fn analyze(r: &Raster) -> Stats {
@@ -159,6 +165,8 @@ fn blockiness(r: &Raster) -> f32 {
     ((seam[0] / seam[1]) / (inner[0] / inner[1])) as f32
 }
 
+/// Preset for `Preset::Auto`. A photo carries grain: many exact colors alone are smooth
+/// shading, and flat art may spread each fill over near-identical shades.
 pub fn choose_preset(s: &Stats) -> Preset {
     if s.noisy_flat() {
         return if s.edge_density < 0.12 {
@@ -169,14 +177,14 @@ pub fn choose_preset(s: &Stats) -> Preset {
     }
     if s.top2 >= 0.88 && s.top16 >= 0.95 {
         Preset::Lineart
-    } else if s.top16 >= 0.9 {
+    } else if s.top16 >= 0.9 || s.flat_shades() {
         // Few-color art cut out on transparency is almost always an icon or sticker.
         if (s.top8 >= 0.96 && s.edge_density < 0.08) || s.transparency > 0.05 {
             Preset::Icon
         } else {
             Preset::Cel
         }
-    } else if s.noise >= 3.0 || s.top64 < 0.3 {
+    } else if s.noise >= 3.0 || (s.top64 < 0.3 && s.noise >= 1.0) {
         Preset::Photo
     } else {
         Preset::Shaded
@@ -411,6 +419,26 @@ mod tests {
             [(x as u32 + n) as u8, (y as u32 + n) as u8, 128]
         });
         assert_eq!(choose_preset(&analyze(&noisy)), Preset::Photo);
+    }
+
+    #[test]
+    fn shaded_cel_fills_pick_cel_and_clean_gradients_pick_shaded() {
+        // Four flat fills, each drifting through ten near-identical shades within one 4-bit bin.
+        let fills = [
+            [18, 18, 18],
+            [242, 242, 242],
+            [226, 114, 98],
+            [130, 130, 130],
+        ];
+        let cel = raster(200, 200, |x, y| {
+            let shade = ((x + y) / 40) as u8;
+            fills[x / 50].map(|c| c + shade)
+        });
+        let s = analyze(&cel);
+        assert!(s.top16 < 0.9 && s.flat_shades(), "{s:?}");
+        assert_eq!(choose_preset(&s), Preset::Cel);
+        let gradient = raster(200, 200, |x, y| [x as u8, y as u8, 128]);
+        assert_eq!(choose_preset(&analyze(&gradient)), Preset::Shaded);
     }
 
     #[test]
