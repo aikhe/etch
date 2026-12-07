@@ -63,6 +63,10 @@ struct Cli {
     #[arg(long, default_value_t = 2, value_parser = parse_precision)]
     precision: u8,
 
+    /// Compact SVG markup: no newlines or group ids, short hex colors, no zero x/y
+    #[arg(long)]
+    minify: bool,
+
     /// Upper bound on traced regions; small regions merge until it fits
     #[arg(long)]
     max_paths: Option<usize>,
@@ -164,6 +168,7 @@ fn main() -> Result<()> {
         seam: cli.seam,
         precision: cli.precision,
         sizing,
+        minify: cli.minify,
     };
     let targets = targets(&cli)?;
     let failures: Vec<String> = cli
@@ -311,7 +316,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_sizing_and_precision_validation() {
+    fn cli_sizing_precision_and_minify() {
         let cli =
             Cli::try_parse_from(["etch", "--scale", "2.5", "--precision", "1", "a.png"]).unwrap();
         assert_eq!(cli.scale, Some(2.5));
@@ -322,6 +327,10 @@ mod tests {
         assert_eq!(cli.scale, None);
         assert_eq!(cli.width, Some(512.0));
         assert_eq!(cli.precision, 2);
+        assert!(!cli.minify);
+
+        let cli = Cli::try_parse_from(["etch", "--minify", "a.png"]).unwrap();
+        assert!(cli.minify);
 
         assert!(Cli::try_parse_from(["etch", "--scale", "2", "--width", "512", "a.png"]).is_err());
         assert!(Cli::try_parse_from(["etch", "--scale", "0", "a.png"]).is_err());

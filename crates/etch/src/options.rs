@@ -96,6 +96,9 @@ pub struct Options {
     pub precision: u8,
     /// Output SVG coordinate sizing.
     pub sizing: Sizing,
+    /// Compact markup: no newlines or group ids, `#rgb` colors where exact, no zero `x`/`y`,
+    /// and lone items carry their own fill instead of a group.
+    pub minify: bool,
 }
 
 impl Default for Options {
@@ -113,6 +116,7 @@ impl Default for Options {
             seam: Seam::default(),
             precision: 2,
             sizing: Sizing::default(),
+            minify: false,
         }
     }
 }
