@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Etch playground</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="style.css" />
+    <script type="module" src="app.js"></script>
+  </head>
+  <body class="app">
+    <aside class="panel">
+      <h1 class="panel__title">Etch</h1>
+
+      <div class="panel__actions">
+        <button class="button button--primary" type="button" id="open">Open image</button>
+        <button class="button" type="button" id="sample">Sample</button>
+        <input type="file" id="file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp" hidden />
+      </div>
+
+      <form class="controls" id="controls">
+        <label class="field">
+          <span class="field__label">Preset</span>
+          <select class="field__control" name="preset">
+            <option>auto</option>
+            <option>icon</option>
+            <option>lineart</option>
+            <option>cel</option>
+            <option>shaded</option>
+            <option>photo</option>
+          </select>
+        </label>
+        <label class="field">
+          <span class="field__label">Detail</span>
+          <select class="field__control" name="detail">
+            <option>low</option>
+            <option selected>normal</option>
+            <option>high</option>
+            <option>ultra</option>
+          </select>
+        </label>
+
+        <div class="field">
+          <span class="field__label">Colors <output class="field__value" data-for="colors"></output></span>
+          <label class="check"><input type="checkbox" name="autoColors" data-auto="colors" checked /> auto</label>
+          <input class="field__range" type="range" name="colors" min="2" max="256" value="16" aria-label="Maximum colors" />
+        </div>
+        <div class="field">
+          <span class="field__label">Smooth <output class="field__value" data-for="smooth"></output></span>
+          <label class="check"><input type="checkbox" name="autoSmooth" data-auto="smooth" checked /> auto</label>
+          <input class="field__range" type="range" name="smooth" min="0" max="1" step="0.05" value="0.4" aria-label="Curve smoothing" />
+        </div>
+
+        <label class="field">
+          <span class="field__label">Layout</span>
+          <select class="field__control" name="layout">
+            <option>stacked</option>
+            <option>cutouts</option>
+          </select>
+        </label>
+        <label class="field">
+          <span class="field__label">Background</span>
+          <select class="field__control" name="background">
+            <option>fill</option>
+            <option>remove</option>
+            <option>keep</option>
+          </select>
+        </label>
+        <label class="field">
+          <span class="field__label">Gradients</span>
+          <select class="field__control" name="gradients">
+            <option>auto</option>
+            <option>on</option>
+            <option>off</option>
+          </select>
+        </label>
+        <label class="field">
+          <span class="field__label">Strokes</span>
+          <select class="field__control" name="strokes">
+            <option>auto</option>
+            <option>on</option>
+            <option>off</option>
+          </select>
+        </label>
+        <label class="field">
+          <span class="field__label">Precision</span>
+          <select class="field__control" name="precision">
+            <option>0</option>
+            <option>1</option>
+            <option selected>2</option>
+            <option>3</option>
+            <option>4</option>
+          </select>
+        </label>
+
+        <div class="controls__checks">
+          <label class="check"><input type="checkbox" name="minify" /> Minify</label>
+          <label class="check"><input type="checkbox" name="trim" /> Trim</label>
+        </div>
+      </form>
+
+      <div class="panel__actions">
+        <button class="button" type="button" id="copy" disabled>Copy SVG</button>
+        <button class="button" type="button" id="download" disabled>Download .svg</button>
+      </div>
+    </aside>
+
+    <main class="viewer">
+      <div class="viewer__toolbar">
+        <fieldset class="segmented" id="zoom">
+          <legend class="segmented__legend">Zoom</legend>
+          <label class="segmented__option"><input type="radio" name="zoom" value="fit" checked /><span>Fit</span></label>
+          <label class="segmented__option"><input type="radio" name="zoom" value="full" /><span>100%</span></label>
+        </fieldset>
+        <label class="check"><input type="checkbox" id="checker" checked /> Checkerboard</label>
+        <span class="viewer__status" id="status" role="status"></span>
+      </div>
+
+      <div class="viewer__stage" id="stage">
+        <p class="viewer__empty" id="empty">Drop an image here, open one, or try the sample.</p>
+        <div class="compare compare--checker" id="compare" hidden>
+          <canvas class="compare__layer compare__layer--raster" id="raster"></canvas>
+          <div class="compare__layer compare__layer--vector">
+            <img class="compare__image" id="vector" alt="Traced SVG" />
+          </div>
+          <input class="compare__slider" id="split" type="range" min="0" max="100" step="0.1" value="50" aria-label="Raster to SVG split" />
+        </div>
+      </div>
+
+      <dl class="stats" id="stats"></dl>
+    </main>
+  </body>
+</html>

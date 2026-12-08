@@ -87,8 +87,13 @@ pub struct Options {
     pub background: Background,
     pub layout: Layout,
     /// Solid fills only: no gradients, and line art keeps filled ink instead of centerline
-    /// strokes.
+    /// strokes. Overrides `gradients` and `strokes`.
     pub flat: bool,
+    /// Fit gradient fills. `None` enables them for the shaded and photo presets.
+    pub gradients: Option<bool>,
+    /// Trace thin ink as centerline strokes (stacked layout only). `None` enables them for
+    /// the line art preset.
+    pub strokes: Option<bool>,
     pub trim: bool,
     pub max_paths: Option<usize>,
     pub seam: Seam,
@@ -111,6 +116,8 @@ impl Default for Options {
             background: Background::default(),
             layout: Layout::default(),
             flat: false,
+            gradients: None,
+            strokes: None,
             trim: false,
             max_paths: None,
             seam: Seam::default(),
@@ -183,6 +190,10 @@ impl FromStr for Colors {
 fn parse_hex(s: &str) -> Result<[u8; 3], ParseError> {
     let h = s.trim().trim_start_matches('#');
     let bad = || ParseError(format!("invalid hex color `{s}`"));
+    // Also keeps the byte slicing below on char boundaries.
+    if !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(bad());
+    }
     let nibble =
         |i: usize| u8::from_str_radix(h.get(i..i + 1).ok_or_else(bad)?, 16).map_err(|_| bad());
     match h.len() {
@@ -228,8 +239,10 @@ pub(crate) struct Params {
     pub max_stroke: f32,
     pub tuck: f32,
     pub seam: Seam,
-    /// Fit linear and radial gradient fills (shaded and photo, unless `flat`).
+    /// Fit linear and radial gradient fills.
     pub gradients: bool,
+    /// Replace thin ink fills with centerline strokes.
+    pub strokes: bool,
     /// Shared-edge raster polish of fill colors and chain geometry (ultra detail).
     pub polish: bool,
 }
@@ -310,7 +323,13 @@ impl Params {
             max_stroke: 12.0,
             tuck: 0.8,
             seam: options.seam,
-            gradients: matches!(preset, Preset::Shaded | Preset::Photo) && !options.flat,
+            gradients: !options.flat
+                && options
+                    .gradients
+                    .unwrap_or(matches!(preset, Preset::Shaded | Preset::Photo)),
+            strokes: !options.flat
+                && options.layout == Layout::Stacked
+                && options.strokes.unwrap_or(preset == Preset::Lineart),
             polish: detail == Detail::Ultra,
         }
     }
@@ -333,6 +352,56 @@ mod tests {
         );
         assert!("1".parse::<Colors>().is_err());
         assert!("#12345".parse::<Colors>().is_err());
+        // Multibyte input must error, not panic on a char boundary.
+        assert!("#1é234".parse::<Colors>().is_err());
+        assert!("#+f+f+f".parse::<Colors>().is_err());
+    }
+
+    #[test]
+    fn gradient_and_stroke_overrides() {
+        let resolve = |preset, flat, gradients, strokes, layout| {
+            let p = Params::resolve(
+                preset,
+                &Options {
+                    flat,
+                    gradients,
+                    strokes,
+                    layout,
+                    ..Options::default()
+                },
+            );
+            (p.gradients, p.strokes)
+        };
+        let stacked = Layout::Stacked;
+        // Preset defaults.
+        assert_eq!(
+            resolve(Preset::Shaded, false, None, None, stacked),
+            (true, false)
+        );
+        assert_eq!(
+            resolve(Preset::Lineart, false, None, None, stacked),
+            (false, true)
+        );
+        // Explicit values win over the preset.
+        let (on, off) = (Some(true), Some(false));
+        assert_eq!(resolve(Preset::Icon, false, on, on, stacked), (true, true));
+        assert_eq!(
+            resolve(Preset::Photo, false, off, None, stacked),
+            (false, false)
+        );
+        assert_eq!(
+            resolve(Preset::Lineart, false, None, off, stacked),
+            (false, false)
+        );
+        // `flat` beats both, and cutouts never stroke.
+        assert_eq!(
+            resolve(Preset::Photo, true, on, on, stacked),
+            (false, false)
+        );
+        assert_eq!(
+            resolve(Preset::Lineart, false, None, on, Layout::Cutouts),
+            (false, false)
+        );
     }
 
     #[test]

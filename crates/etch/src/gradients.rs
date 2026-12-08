@@ -93,6 +93,13 @@ pub struct Stop {
     pub color: [f32; 3],
 }
 
+impl Stop {
+    /// The color as written to SVG.
+    pub fn rgb(&self) -> [u8; 3] {
+        rgb8(self.color)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Gradient {
     pub geometry: Geometry,

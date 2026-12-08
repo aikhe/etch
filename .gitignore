@@ -1,3 +1,4 @@
 /target
 /results/**/*.png
 /scratch
+/pkg
