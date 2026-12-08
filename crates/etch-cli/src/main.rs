@@ -163,6 +163,8 @@ fn main() -> Result<()> {
         background: cli.bg,
         layout: cli.layout,
         flat: cli.flat,
+        gradients: None,
+        strokes: None,
         trim: cli.trim,
         max_paths: cli.max_paths,
         seam: cli.seam,

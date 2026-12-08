@@ -25,9 +25,15 @@ mod strokes;
 mod svg;
 
 use std::fmt;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
 
+pub use curves::{Curve, P, Seg};
+pub use gradients::{Geometry, Gradient, Stop};
 pub use options::{Background, Colors, Detail, Layout, Options, ParseError, Preset, Seam, Sizing};
+pub use primitives::Primitive;
+pub use svg::{Item, Layer, Paint, Scene};
 
 /// An 8-bit straight-alpha RGBA image.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,7 +67,10 @@ impl Image {
         if width == 0 || height == 0 {
             return Err(Error::Empty);
         }
-        let expected = width as usize * height as usize * 4;
+        // Saturates so oversized dimensions cannot wrap around on 32-bit targets.
+        let expected = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
         if rgba.len() != expected {
             return Err(Error::BufferSize {
                 expected,
@@ -103,43 +112,61 @@ pub struct Stats {
 pub struct Trace {
     pub svg: String,
     pub stats: Stats,
-    /// Wall time per pipeline stage, in order.
+    /// Wall time per pipeline stage, in order. All zero on `wasm32`, which has no clock.
     pub timings: Vec<(&'static str, Duration)>,
 }
 
+/// Stage stopwatch. `Instant::now` panics on `wasm32`, so laps there record zero.
 struct Timer {
+    #[cfg(not(target_arch = "wasm32"))]
     last: Instant,
     laps: Vec<(&'static str, Duration)>,
 }
 
 impl Timer {
+    fn start() -> Self {
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            last: Instant::now(),
+            laps: Vec::new(),
+        }
+    }
+
     fn lap(&mut self, name: &'static str) {
-        let now = Instant::now();
-        self.laps.push((name, now - self.last));
-        self.last = now;
+        #[cfg(not(target_arch = "wasm32"))]
+        let elapsed = {
+            let now = Instant::now();
+            now - std::mem::replace(&mut self.last, now)
+        };
+        #[cfg(target_arch = "wasm32")]
+        let elapsed = Duration::ZERO;
+        self.laps.push((name, elapsed));
     }
 }
 
 /// Traces `image` into an SVG document.
 pub fn trace(image: &Image, options: &Options) -> Trace {
+    trace_with_scene(image, options).0
+}
+
+/// Like [`trace`], also returning the scene the SVG was written from.
+pub fn trace_with_scene(image: &Image, options: &Options) -> (Trace, Scene) {
     let (scene, mut stats, mut timer) = build(image, options);
     let svg = scene.to_svg(options);
     timer.lap("svg");
     stats.paths = scene.path_count();
     stats.gradients = scene.gradients.len();
     (stats.cubics, stats.lines) = scene.segment_counts();
-    Trace {
+    let trace = Trace {
         svg,
         stats,
         timings: timer.laps,
-    }
+    };
+    (trace, scene)
 }
 
-fn build(image: &Image, options: &Options) -> (svg::Scene, Stats, Timer) {
-    let mut timer = Timer {
-        last: Instant::now(),
-        laps: Vec::new(),
-    };
+fn build(image: &Image, options: &Options) -> (Scene, Stats, Timer) {
+    let mut timer = Timer::start();
     let raster = preprocess::Raster::from_image(image);
     let image_stats = preprocess::analyze(&raster);
     let preset = match options.preset {
@@ -199,18 +226,17 @@ fn build(image: &Image, options: &Options) -> (svg::Scene, Stats, Timer) {
         timer.lap("nudge");
     }
 
-    // Line art with fills allowed gets centerline strokes in place of thin ink regions.
-    let ink = (preset == Preset::Lineart && !options.flat && options.layout == Layout::Stacked)
-        .then(|| {
-            strokes::ink(
-                &seg,
-                &raster.rgb,
-                &palette,
-                svg::background_label(&seg),
-                params.max_stroke,
-                shaping,
-            )
-        });
+    // Centerline strokes replace thin ink regions.
+    let ink = params.strokes.then(|| {
+        strokes::ink(
+            &seg,
+            &raster.rgb,
+            &palette,
+            svg::background_label(&seg),
+            params.max_stroke,
+            shaping,
+        )
+    });
     if ink.is_some() {
         timer.lap("strokes");
     }

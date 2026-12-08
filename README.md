@@ -1,6 +1,6 @@
 # Etch
 
-Pure-Rust raster-to-vector engine built on a planar shared-edge mesh: the `etch` library and CLI.
+Pure-Rust raster-to-vector engine built on a planar shared-edge mesh: the `etch` library, CLI, and WebAssembly build (`etch-wasm`).
 
 The library has zero required dependencies. `rayon` is optional behind the default `parallel` feature.
 
@@ -27,6 +27,38 @@ Every boundary between two regions is found once on the pixel-corner lattice, sh
 - `stacked` (default) paints back to front by nesting depth. A hole is dropped when its children cover it. Where a region abuts a sibling painted above it, its edge is offset up to 0.8 px under that sibling (capped by the sibling's thickness), so anti-aliasing cannot conflate into a hairline.
   Fills next to an ink stroke reach under it to its centerline. Primitives are used for untucked single-loop shapes.
 - `cutouts` emits each region as an exact compound path (outer loop + holes, `evenodd`) built from the shared chains, with zero overlap. Renderers show faint conflation seams along shared edges, as with any abutting-shape SVG. Only isolated islands become primitives, so exact shared edges stay exact. Line art is not stroked in this layout.
+
+## WebAssembly
+
+Needs the `wasm32-unknown-unknown` target and [`wasm-pack`](https://github.com/rustwasm/wasm-pack). Build an ES module into `pkg/`:
+
+```powershell
+wasm-pack build crates/etch-wasm --target web --release --out-dir ../../pkg
+```
+
+```ts
+import init, { traceSvg, traceScene } from "./pkg/etch_wasm.js";
+
+await init();
+const { data, width, height } = context.getImageData(0, 0, canvas.width, canvas.height);
+const { svg, stats } = traceSvg(data, width, height, { preset: "auto", minify: true });
+const { palette, scene } = traceScene(data, width, height, { colors: ["#111827", "#fff"] });
+```
+
+- Options mirror the CLI flags in camelCase, plus `gradients` and `strokes` to override the preset. Invalid values throw a message string.
+- `scene` holds paint-ordered layers, gradients and path segments in source image pixels. Fill subpaths are closed; items with a `stroke` width are open paths.
+- All types are in the generated `pkg/etch_wasm.d.ts`.
+- Tracing is synchronous and single-threaded, so call it from a Web Worker.
+
+`node results/wasm-test/verify.mjs [image ...]` checks the built bundle. It needs `sharp` and `@resvg/resvg-js`: point `ETCH_HARNESS` at a `package.json` that has them.
+
+### Playground
+
+A static page for trying options, with a raster/SVG split view. Build `pkg/`, serve the repository root, and open <http://localhost:8080/playground/>:
+
+```powershell
+bunx http-server -c-1 .
+```
 
 ## CLI
 

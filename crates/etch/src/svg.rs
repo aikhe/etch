@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 
 use crate::color::hex;
 use crate::curves::{Curve, P, Seg, Shape, fit, offset_points, sharp_at};
-use crate::gradients::{Geometry, Gradient, rgb8};
+use crate::gradients::{Geometry, Gradient};
 use crate::mesh::{Mesh, Ref};
 use crate::options::{Background, Layout, Options, Seam, Sizing};
 use crate::par;
@@ -37,15 +37,22 @@ pub struct Layer {
     pub items: Vec<Item>,
 }
 
+/// The traced drawing, in paint order. All geometry is in processing-space pixels: multiply
+/// coordinates, radii and stroke widths by `scale` to get source image pixels.
 #[derive(Clone, Debug)]
 pub struct Scene {
+    /// Source image width.
     pub width: u32,
+    /// Source image height.
     pub height: u32,
     /// Processing-to-source coordinate factor applied on output.
     pub scale: f32,
+    /// Paint of the full-canvas backdrop, if any.
     pub background: Option<Paint>,
     pub layers: Vec<Layer>,
     pub gradients: Vec<Gradient>,
+    /// sRGB colors of the segmented regions. Every solid paint is one of these.
+    pub palette: Vec<[u8; 3]>,
 }
 
 pub struct SceneInput<'a> {
@@ -442,6 +449,7 @@ pub fn build_scene(inp: &SceneInput) -> Scene {
         background,
         layers,
         gradients,
+        palette: palette.to_vec(),
     }
 }
 
@@ -943,7 +951,7 @@ fn write_gradient(out: &mut String, k: usize, g: &Gradient, fmt: &SvgFmt) {
             out,
             r#"<stop offset="{}" stop-color="{}"/>"#,
             fmt_frac(stop.offset),
-            fmt.color(rgb8(stop.color))
+            fmt.color(stop.rgb())
         );
     }
     out.push_str(match g.geometry {
