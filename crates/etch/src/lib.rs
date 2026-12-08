@@ -148,8 +148,8 @@ fn build(image: &Image, options: &Options) -> (svg::Scene, Stats, Timer) {
     };
     let params = options::Params::resolve(preset, options);
     let (mut raster, scale) = preprocess::fit_budget(raster, params.pixel_budget);
-    // Gradient fits and polish measure against the unfiltered pixels.
-    let source = (params.gradients || params.polish).then(|| raster.clone());
+    // Duplicate-paint checks, gradient fits and polish measure against the unfiltered pixels.
+    let source = raster.clone();
     if image_stats.noisy_flat() {
         // Compression ringing and block noise around flat fills.
         preprocess::bilateral(&mut raster, 1.5, 40.0);
@@ -168,15 +168,14 @@ fn build(image: &Image, options: &Options) -> (svg::Scene, Stats, Timer) {
     let palette = quantize::palette(&deblended, &raster.opaque, &params);
     timer.lap("quantize");
 
-    let mut seg = segment::segment(&raster, &deblended, &palette, &params);
+    let mut seg = segment::segment(&raster, &source, &deblended, &palette, &params);
     timer.lap("segment");
-    let fills = match &source {
-        Some(src) if params.gradients => {
-            let fills = gradients::apply(&mut seg, &palette, &raster, src);
-            timer.lap("gradients");
-            fills
-        }
-        _ => vec![None; seg.regions.len()],
+    let fills = if params.gradients {
+        let fills = gradients::apply(&mut seg, &palette, &raster, &source);
+        timer.lap("gradients");
+        fills
+    } else {
+        vec![None; seg.regions.len()]
     };
     let palette = segment::compact(&mut seg, &palette);
 
@@ -186,7 +185,7 @@ fn build(image: &Image, options: &Options) -> (svg::Scene, Stats, Timer) {
     let shaping = curves::Shaping::from_params(&params);
     let mut shapes = curves::shape_all(&mesh, &seg, &raster, &palette, &fills, shaping);
     timer.lap("curves");
-    let polish_source = source.as_ref().filter(|_| params.polish);
+    let polish_source = params.polish.then_some(&source);
     if let Some(src) = polish_source {
         polish::nudge(
             &mut shapes,

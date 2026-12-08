@@ -281,6 +281,12 @@ impl Params {
             Some(Colors::Fixed(p)) => (p.len(), Some(p.clone())),
             None => (((colors as f32 * cs).round() as usize).clamp(2, 256), None),
         };
+        // Finer detail keeps closer paints apart; a fixed palette's colors are all deliberate.
+        let dup_contrast = if fixed_palette.is_some() {
+            0.0
+        } else {
+            dup_contrast * ms
+        };
         Self {
             max_colors,
             fixed_palette,
@@ -327,6 +333,24 @@ mod tests {
         );
         assert!("1".parse::<Colors>().is_err());
         assert!("#12345".parse::<Colors>().is_err());
+    }
+
+    #[test]
+    fn dup_contrast_scales_with_detail_and_fixed_palette_disables_it() {
+        let dup = |detail, colors| {
+            let options = Options {
+                detail: Some(detail),
+                colors,
+                ..Options::default()
+            };
+            Params::resolve(Preset::Cel, &options).dup_contrast
+        };
+        let levels =
+            [Detail::Low, Detail::Normal, Detail::High, Detail::Ultra].map(|d| dup(d, None));
+        assert!(levels.windows(2).all(|p| p[0] > p[1]), "{levels:?}");
+        assert_eq!(levels[1], 0.045);
+        let fixed = Some(Colors::Fixed(vec![[0x37; 3], [0x42; 3]]));
+        assert_eq!(dup(Detail::Normal, fixed), 0.0);
     }
 
     #[test]
