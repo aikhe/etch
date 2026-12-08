@@ -702,11 +702,155 @@ impl Slots {
     }
 }
 
-/// Normal equations of one band: `A` (slots²), `b` (slots × rgb) and the summed squared target.
+/// Sparse symmetric matrix: each row's nonzero `(column, value)` entries, sorted by column.
+/// A pixel mixes at most `MAX_LAYERS` slots, so memory follows the slots that actually meet.
+struct Sparse(Vec<Vec<(u32, f64)>>);
+
+impl Sparse {
+    fn add(&mut self, i: usize, j: usize, v: f64) {
+        let row = &mut self.0[i];
+        match row.binary_search_by_key(&(j as u32), |e| e.0) {
+            Ok(k) => row[k].1 += v,
+            Err(k) => row.insert(k, (j as u32, v)),
+        }
+    }
+
+    fn diagonal(&self, i: usize) -> f64 {
+        let row = &self.0[i];
+        row.binary_search_by_key(&(i as u32), |e| e.0)
+            .map_or(0.0, |k| row[k].1)
+    }
+
+    /// `(A + shift·I) x`, all three channels in one pass.
+    fn mul(&self, x: &[[f64; 3]], shift: f64) -> Vec<[f64; 3]> {
+        self.0
+            .iter()
+            .zip(x)
+            .map(|(row, own)| {
+                row.iter().fold(own.map(|v| shift * v), |sum, &(j, a)| {
+                    let v = x[j as usize];
+                    [0, 1, 2].map(|c| sum[c] + a * v[c])
+                })
+            })
+            .collect()
+    }
+}
+
+/// Per-channel dot product.
+fn dot(a: &[[f64; 3]], b: &[[f64; 3]]) -> [f64; 3] {
+    a.iter().zip(b).fold([0.0; 3], |sum, (u, v)| {
+        [0, 1, 2].map(|c| sum[c] + u[c] * v[c])
+    })
+}
+
+/// Normal equations of the paint fit: `A` (slots²), `b` (slots × rgb) and the summed squared
+/// target.
 struct Normal {
-    a: Vec<f64>,
+    a: Sparse,
     b: Vec<[f64; 3]>,
     tt: f64,
+}
+
+impl Normal {
+    fn new(slots: usize) -> Self {
+        Self {
+            a: Sparse(vec![Vec::new(); slots]),
+            b: vec![[0.0; 3]; slots],
+            tt: 0.0,
+        }
+    }
+
+    /// Adds one pixel: the weighted slots it mixes (`usize::MAX` marks an unused entry) and the
+    /// color that mix should equal.
+    fn observe(&mut self, ids: [usize; MAX_LAYERS], wts: [f32; MAX_LAYERS], target: [f64; 3]) {
+        self.tt += target.iter().map(|v| v * v).sum::<f64>();
+        let used = || {
+            ids.into_iter()
+                .zip(wts.map(f64::from))
+                .filter(|&(s, _)| s != usize::MAX)
+        };
+        for (i, wi) in used() {
+            for (b, t) in self.b[i].iter_mut().zip(target) {
+                *b += wi * t;
+            }
+            for (j, wj) in used() {
+                self.a.add(i, j, wi * wj);
+            }
+        }
+    }
+
+    fn merge(&mut self, other: &Normal) {
+        for (i, row) in other.a.0.iter().enumerate() {
+            for &(j, v) in row {
+                self.a.add(i, j as usize, v);
+            }
+        }
+        for (x, y) in self.b.iter_mut().zip(&other.b) {
+            for c in 0..3 {
+                x[c] += y[c];
+            }
+        }
+        self.tt += other.tt;
+    }
+
+    /// Summed squared error of the render with slot colors `x`.
+    fn sse(&self, x: &[[f64; 3]]) -> f64 {
+        let [quad, linear] = [dot(x, &self.a.mul(x, 0.0)), dot(x, &self.b)];
+        self.tt + (0..3).map(|c| quad[c] - 2.0 * linear[c]).sum::<f64>()
+    }
+
+    /// Solves `(A + λI) x = b + λ x0` per channel by conjugate gradients with a diagonal
+    /// preconditioner, starting at `x0`. `λ` (one pixel's weight) keeps unseen slots at their
+    /// old colors. It also keeps every eigenvalue at least 1, so the residual norm bounds the
+    /// color error.
+    fn solve(&self, x0: &[[f64; 3]]) -> Vec<[f64; 3]> {
+        const LAMBDA: f64 = 1.0;
+        const TOLERANCE: f64 = 1e-3;
+        const MAX_ITERATIONS: usize = 200;
+        let inverse: Vec<f64> = (0..x0.len())
+            .map(|i| 1.0 / (self.a.diagonal(i) + LAMBDA))
+            .collect();
+        let precondition = |r: &[[f64; 3]]| -> Vec<[f64; 3]> {
+            r.iter()
+                .zip(&inverse)
+                .map(|(v, &d)| v.map(|v| v * d))
+                .collect()
+        };
+        let mut x = x0.to_vec();
+        // At `x0` the ridge terms cancel, leaving `b - A x0`.
+        let mut r: Vec<[f64; 3]> = self
+            .b
+            .iter()
+            .zip(self.a.mul(x0, 0.0))
+            .map(|(b, ax)| [0, 1, 2].map(|c| b[c] - ax[c]))
+            .collect();
+        let mut p = precondition(&r);
+        let mut rz = dot(&r, &p);
+        for _ in 0..MAX_ITERATIONS {
+            // A converged channel takes zero-length steps while the others finish.
+            let live = dot(&r, &r).map(|v| v > TOLERANCE * TOLERANCE);
+            if live == [false; 3] {
+                break;
+            }
+            let q = self.a.mul(&p, LAMBDA);
+            let pq = dot(&p, &q);
+            let alpha = [0, 1, 2].map(|c| if live[c] { rz[c] / pq[c] } else { 0.0 });
+            for i in 0..x.len() {
+                for c in 0..3 {
+                    x[i][c] += alpha[c] * p[i][c];
+                    r[i][c] -= alpha[c] * q[i][c];
+                }
+            }
+            let z = precondition(&r);
+            let next = dot(&r, &z);
+            let beta = [0, 1, 2].map(|c| if live[c] { next[c] / rz[c] } else { 0.0 });
+            for (p, z) in p.iter_mut().zip(z) {
+                *p = [0, 1, 2].map(|c| z[c] + beta[c] * p[c]);
+            }
+            rz = next;
+        }
+        x
+    }
 }
 
 /// Refits every solid color and gradient stop of `scene` to `source` by least squares over the
@@ -755,23 +899,12 @@ pub fn recolor(scene: &mut Scene, source: &Raster) {
             ((k + 1) * band).min(h),
         )
     });
-    let m = slots.count;
-    let mut a = vec![0f64; m * m];
-    let mut b = vec![[0f64; 3]; m];
-    let mut tt = 0.0;
-    for part in parts {
-        for (x, y) in a.iter_mut().zip(&part.a) {
-            *x += y;
-        }
-        for (x, y) in b.iter_mut().zip(&part.b) {
-            for c in 0..3 {
-                x[c] += y[c];
-            }
-        }
-        tt += part.tt;
+    let mut normal = Normal::new(slots.count);
+    for part in &parts {
+        normal.merge(part);
     }
     // Current colors, then the ridge-regularized solve pulled toward them.
-    let mut old = vec![[0f64; 3]; m];
+    let mut old = vec![[0f64; 3]; slots.count];
     for (i, c) in slots.solids.iter().enumerate() {
         old[i] = c.map(f64::from);
     }
@@ -780,26 +913,12 @@ pub fn recolor(scene: &mut Scene, source: &Raster) {
             old[slots.base[k] + j] = s.color.map(f64::from);
         }
     }
-    let Some(new) = solve(&a, &b, &old, m) else {
-        return;
-    };
-    let new: Vec<[f64; 3]> = new
+    let new: Vec<[f64; 3]> = normal
+        .solve(&old)
         .iter()
         .map(|c| c.map(|v| v.round().clamp(0.0, 255.0)))
         .collect();
-    let sse = |c: &[[f64; 3]]| {
-        let mut e = tt;
-        for ch in 0..3 {
-            for i in 0..m {
-                e -= 2.0 * b[i][ch] * c[i][ch];
-                for j in 0..m {
-                    e += c[i][ch] * a[i * m + j] * c[j][ch];
-                }
-            }
-        }
-        e
-    };
-    if sse(&new) >= sse(&old) {
+    if normal.sse(&new) >= normal.sse(&old) {
         return;
     }
     let solid = |c: [u8; 3]| new[slots.solid(c)].map(|v| v as u8);
@@ -808,6 +927,12 @@ pub fn recolor(scene: &mut Scene, source: &Raster) {
     }
     for l in &mut scene.layers {
         if let Paint::Solid(c) = &mut l.paint {
+            *c = solid(*c);
+        }
+    }
+    // Palette entries follow the solid paints drawn from them.
+    for c in &mut scene.palette {
+        if slots.solids.contains(c) {
             *c = solid(*c);
         }
     }
@@ -899,12 +1024,7 @@ fn normal_band(
             }
         }
     }
-    let m = slots.count;
-    let mut out = Normal {
-        a: vec![0.0; m * m],
-        b: vec![[0.0; 3]; m],
-        tt: 0.0,
-    };
+    let mut out = Normal::new(slots.count);
     for y in 0..rows {
         for x in 0..w {
             let i = (y0 + y) * w + x;
@@ -915,66 +1035,10 @@ fn normal_band(
             let total: f32 = wts[k].iter().sum();
             // Uncovered paint shows white, as the page renders it.
             let s = source.rgb[i].map(|v| v as f64 - (1.0 - total as f64).max(0.0) * 255.0);
-            out.tt += s.iter().map(|v| v * v).sum::<f64>();
-            for p in 0..MAX_LAYERS {
-                let (sp, wp) = (ids[k][p], wts[k][p] as f64);
-                if sp == usize::MAX {
-                    continue;
-                }
-                for (bc, &sc) in out.b[sp].iter_mut().zip(&s) {
-                    *bc += wp * sc;
-                }
-                for q in 0..MAX_LAYERS {
-                    if ids[k][q] != usize::MAX {
-                        out.a[sp * m + ids[k][q]] += wp * wts[k][q] as f64;
-                    }
-                }
-            }
+            out.observe(ids[k], wts[k], s);
         }
     }
     out
-}
-
-/// Solves `(A + λI) x = b + λ x0` per channel by Cholesky; `λ` (one pixel's weight) keeps
-/// unseen slots at their old colors.
-fn solve(a: &[f64], b: &[[f64; 3]], x0: &[[f64; 3]], m: usize) -> Option<Vec<[f64; 3]>> {
-    const LAMBDA: f64 = 1.0;
-    let mut l = vec![0f64; m * m];
-    for i in 0..m {
-        for j in 0..=i {
-            let mut s = a[i * m + j] + if i == j { LAMBDA } else { 0.0 };
-            for k in 0..j {
-                s -= l[i * m + k] * l[j * m + k];
-            }
-            if i == j {
-                if s <= 0.0 {
-                    return None;
-                }
-                l[i * m + i] = s.sqrt();
-            } else {
-                l[i * m + j] = s / l[j * m + j];
-            }
-        }
-    }
-    let mut x = vec![[0f64; 3]; m];
-    for c in 0..3 {
-        let mut y = vec![0f64; m];
-        for i in 0..m {
-            let mut s = b[i][c] + LAMBDA * x0[i][c];
-            for k in 0..i {
-                s -= l[i * m + k] * y[k];
-            }
-            y[i] = s / l[i * m + i];
-        }
-        for i in (0..m).rev() {
-            let mut s = y[i];
-            for k in i + 1..m {
-                s -= l[k * m + i] * x[k][c];
-            }
-            x[i][c] = s / l[i * m + i];
-        }
-    }
-    Some(x)
 }
 
 #[cfg(test)]
@@ -1079,10 +1143,12 @@ mod tests {
                 },
             ],
             gradients: vec![wrong],
+            palette: vec![[230, 230, 230], [60, 60, 60]],
         };
         recolor(&mut scene, &src);
         assert_eq!(scene.background, Some(Paint::Solid([200, 200, 200])));
         assert_eq!(scene.layers[0].paint, Paint::Solid([40, 90, 160]));
+        assert_eq!(scene.palette, [[200, 200, 200], [40, 90, 160]]);
         for (got, want) in scene.gradients[0].stops.iter().zip(&ramp.stops) {
             for c in 0..3 {
                 assert!(
@@ -1091,6 +1157,108 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Dense Gaussian elimination of a small symmetric positive-definite system.
+    fn dense_solve(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Vec<f64> {
+        let n = b.len();
+        for k in 0..n {
+            let (done, rest) = a.split_at_mut(k + 1);
+            let pivot = &done[k];
+            for (i, row) in (k + 1..n).zip(rest) {
+                let f = row[k] / pivot[k];
+                for (v, &p) in row.iter_mut().zip(pivot) {
+                    *v -= f * p;
+                }
+                b[i] -= f * b[k];
+            }
+        }
+        for k in (0..n).rev() {
+            let known: f64 = (k + 1..n).map(|j| a[k][j] * b[j]).sum();
+            b[k] = (b[k] - known) / a[k][k];
+        }
+        b
+    }
+
+    #[test]
+    fn large_sparse_solve_matches_dense_blocks() {
+        // 2000 slots in independent blocks of 20, plus one slot no pixel sees. Pixels mix up to
+        // four cyclic neighbors of a block, so each block checks against its own dense solve.
+        const BLOCK: usize = 20;
+        let m = 2001;
+        let mut seed = 1u32;
+        let mut random = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) as f32 / 65_536.0
+        };
+        let mut normal = Normal::new(m);
+        let mut pixels = Vec::new();
+        for n in 0..40_000 {
+            let (block, at) = (n / BLOCK % 100, n % BLOCK);
+            let ids: [usize; MAX_LAYERS] = std::array::from_fn(|k| {
+                if k <= n % 3 + 1 {
+                    block * BLOCK + (at + k) % BLOCK
+                } else {
+                    usize::MAX
+                }
+            });
+            let raw = ids.map(|s| {
+                if s == usize::MAX {
+                    0.0
+                } else {
+                    random() + 0.05
+                }
+            });
+            let sum: f32 = raw.iter().sum();
+            let wts = raw.map(|w| w / sum);
+            let target = [0; 3].map(|_| f64::from(random()) * 255.0);
+            normal.observe(ids, wts, target);
+            pixels.push((ids, wts, target));
+        }
+        // A slot meets itself and three neighbors on each side, and nothing else is stored.
+        assert!(normal.a.0.iter().all(|row| row.len() <= 7));
+        let old: Vec<[f64; 3]> = (0..m).map(|i| [(i % 256) as f64; 3]).collect();
+        let new = normal.solve(&old);
+        assert_eq!(new[m - 1], old[m - 1]);
+
+        for block in 0..100 {
+            let range = block * BLOCK..(block + 1) * BLOCK;
+            for c in 0..3 {
+                let mut a = vec![vec![0.0; BLOCK]; BLOCK];
+                for (i, row) in range.clone().zip(&mut a) {
+                    for &(j, v) in &normal.a.0[i] {
+                        row[j as usize - range.start] = v;
+                    }
+                    row[i - range.start] += 1.0;
+                }
+                let b = range.clone().map(|i| normal.b[i][c] + old[i][c]).collect();
+                for (i, want) in range.clone().zip(dense_solve(a, b)) {
+                    assert!(
+                        (new[i][c] - want).abs() < 2e-3,
+                        "slot {i}: {} vs {want}",
+                        new[i][c]
+                    );
+                }
+            }
+        }
+
+        let direct: f64 = pixels
+            .iter()
+            .flat_map(|&(ids, wts, target)| {
+                let new = &new;
+                (0..3).map(move |c| {
+                    let mix: f64 = ids
+                        .into_iter()
+                        .zip(wts)
+                        .filter(|&(s, _)| s != usize::MAX)
+                        .map(|(s, w)| f64::from(w) * new[s][c])
+                        .sum();
+                    (target[c] - mix).powi(2)
+                })
+            })
+            .sum();
+        assert!((normal.sse(&new) - direct).abs() < 1e-9 * direct);
+        assert!(normal.sse(&new) < normal.sse(&old));
     }
 
     #[test]
