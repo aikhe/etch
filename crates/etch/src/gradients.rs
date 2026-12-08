@@ -31,26 +31,58 @@ pub enum Geometry {
 impl Geometry {
     /// Unclamped gradient parameter at `p`.
     pub fn t(&self, p: P) -> f32 {
-        match *self {
+        Param::new(*self).at(p)
+    }
+}
+
+/// A geometry's parameter as a linear map from `origin`, with its divisions done once so
+/// evaluating many pixels costs a few multiplies each.
+#[derive(Clone, Copy)]
+struct Param {
+    origin: P,
+    /// Linear: the first row maps to `t`. Radial: the rows map to ellipse coordinates `(u, v)`
+    /// and `t` is their length.
+    rows: [P; 2],
+    radial: bool,
+}
+
+impl Param {
+    fn new(g: Geometry) -> Self {
+        match g {
             Geometry::Linear { from, to } => {
                 let d = [to[0] - from[0], to[1] - from[1]];
-                let len2 = (d[0] * d[0] + d[1] * d[1]).max(1e-12);
-                ((p[0] - from[0]) * d[0] + (p[1] - from[1]) * d[1]) / len2
+                let inv = 1.0 / (d[0] * d[0] + d[1] * d[1]).max(1e-12);
+                Self {
+                    origin: from,
+                    rows: [[d[0] * inv, d[1] * inv], [0.0; 2]],
+                    radial: false,
+                }
             }
             Geometry::Radial {
                 center,
                 axes: [a, b],
             } => {
                 let det = a[0] * b[1] - a[1] * b[0];
-                if det.abs() < 1e-12 {
-                    return 0.0;
+                // A degenerate ellipse puts every pixel at its center.
+                let inv = if det.abs() < 1e-12 { 0.0 } else { 1.0 / det };
+                Self {
+                    origin: center,
+                    rows: [[b[1] * inv, -b[0] * inv], [-a[1] * inv, a[0] * inv]],
+                    radial: true,
                 }
-                let q = [p[0] - center[0], p[1] - center[1]];
-                let u = (q[0] * b[1] - q[1] * b[0]) / det;
-                let v = (a[0] * q[1] - a[1] * q[0]) / det;
-                u.hypot(v)
             }
         }
+    }
+
+    fn at(&self, p: P) -> f32 {
+        let q = [p[0] - self.origin[0], p[1] - self.origin[1]];
+        let u = q[0] * self.rows[0][0] + q[1] * self.rows[0][1];
+        if !self.radial {
+            return u;
+        }
+        let v = q[0] * self.rows[1][0] + q[1] * self.rows[1][1];
+        // Pixel-scale coordinates cannot overflow, so no `hypot` library call is needed.
+        (u * u + v * v).sqrt()
     }
 }
 
@@ -93,6 +125,13 @@ impl Gradient {
         self.color_at_t(self.geometry.t(p))
     }
 
+    fn shader(&self) -> Shader<'_> {
+        Shader {
+            gradient: self,
+            param: Param::new(self.geometry),
+        }
+    }
+
     /// Largest Oklab distance between any two stops.
     pub fn span(&self) -> f32 {
         let labs: Vec<Oklab> = self
@@ -107,6 +146,18 @@ impl Gradient {
             }
         }
         best
+    }
+}
+
+/// `Gradient::color_at` for many points, with the geometry's divisions done once.
+struct Shader<'a> {
+    gradient: &'a Gradient,
+    param: Param,
+}
+
+impl Shader<'_> {
+    fn at(&self, p: P) -> [f32; 3] {
+        self.gradient.color_at_t(self.param.at(p))
     }
 }
 
@@ -213,20 +264,13 @@ struct Samples<'a> {
 
 impl Samples<'_> {
     fn pos(&self, i: u32) -> P {
-        let i = i as usize;
-        [(i % self.w) as f32 + 0.5, (i / self.w) as f32 + 0.5]
+        // 32-bit division: pixel indices fit, and it is several times faster than 64-bit.
+        let w = self.w as u32;
+        [(i % w) as f32 + 0.5, (i / w) as f32 + 0.5]
     }
 
     fn color(&self, i: u32) -> [f32; 3] {
         self.rgb[i as usize].map(f32::from)
-    }
-
-    /// Half the squared step to the right neighbor in the same region: per-pixel noise variance
-    /// (summed over channels) for uncorrelated grain.
-    fn grain(&self, i: u32) -> Option<f64> {
-        let j = i as usize + 1;
-        (j % self.w != 0 && self.region[j] == self.region[i as usize])
-            .then(|| 0.5 * sq_dist(self.color(i), self.color(j as u32)))
     }
 }
 
@@ -252,7 +296,7 @@ pub fn apply(
     let checked: Vec<Option<Link>> = par::map_range(candidates.len(), |k| {
         let (a, b, _) = candidates[k];
         let g = ctx.gather(&[a, b], PAIR_SAMPLES);
-        let f = fit(&g.px, &sm, &[a.min(b), a.max(b)])?;
+        let f = fit(&g.px, &points(&g.px, &sm), &sm, &[a.min(b), a.max(b)])?;
         g.links(f.sse).then(|| {
             let gain = (g.flat - g.floor).max(1.0) / (f.sse - g.floor).max(1.0);
             (a, b, gain as f32)
@@ -320,7 +364,7 @@ pub fn apply(
         if g.flat - g.floor.min(g.flat) < SINGLE_GAIN * g.px.len() as f64 {
             return None;
         }
-        let first = fit(&g.px, &sm, &[r as u32])?;
+        let first = fit(&g.px, &points(&g.px, &sm), &sm, &[r as u32])?;
         (g.beats(first.sse, SINGLE_RATIO)
             && g.flat - first.sse >= SINGLE_GAIN * g.px.len() as f64
             && first.gradient.span() >= MIN_SPAN)
@@ -333,11 +377,20 @@ pub fn apply(
         .collect()
 }
 
-/// What group fits share: region pixels, source colors, and each region's flat paint.
+/// A pixel's squared error (sRGB², summed) under its region's flat paint, and its grain: half
+/// the squared step to the right neighbor in the same region, the per-pixel noise variance for
+/// uncorrelated grain. Both are integers or halves of them, exact in `f32`.
+#[derive(Clone, Copy, Default)]
+struct PixelErr {
+    flat: f32,
+    grain: Option<f32>,
+}
+
+/// What group fits share: region pixels, source colors, and each pixel's flat error and grain.
 struct Ctx<'a> {
     members: &'a Members,
     sm: &'a Samples<'a>,
-    paint: Vec<[f32; 3]>,
+    errs: Vec<PixelErr>,
     /// Soft borders that touch a region in no linked group, and which regions those are.
     loose: Vec<Link>,
     free: Vec<bool>,
@@ -350,18 +403,43 @@ impl<'a> Ctx<'a> {
         seg: &Segmentation,
         palette: &[[u8; 3]],
     ) -> Self {
-        let paint = seg
+        let paint: Vec<[f32; 3]> = seg
             .regions
             .iter()
             .map(|r| palette[r.label as usize].map(f32::from))
             .collect();
+        let w = sm.w;
+        let mut errs = vec![PixelErr::default(); sm.region.len()];
+        par::chunks_mut(&mut errs, w, |y, row| {
+            for (x, e) in row.iter_mut().enumerate() {
+                let i = y * w + x;
+                let r = sm.region[i];
+                if r == NONE {
+                    continue;
+                }
+                let c = sm.color(i as u32);
+                *e = PixelErr {
+                    flat: sq_dist(c, paint[r as usize]) as f32,
+                    grain: (x + 1 < w && sm.region[i + 1] == r)
+                        .then(|| (0.5 * sq_dist(c, sm.color(i as u32 + 1))) as f32),
+                };
+            }
+        });
         Self {
             members,
             sm,
-            paint,
+            errs,
             loose: Vec::new(),
             free: Vec::new(),
         }
+    }
+
+    fn flat(&self, i: u32) -> f64 {
+        self.errs[i as usize].flat as f64
+    }
+
+    fn grain(&self, i: u32) -> Option<f64> {
+        self.errs[i as usize].grain.map(f64::from)
     }
 
     /// Evenly spread sample pixels of the regions, and their squared error as flat fills.
@@ -372,11 +450,10 @@ impl<'a> Ctx<'a> {
         let mut flat = 0f64;
         let mut noise = [0f64; 2];
         for &r in regions {
-            let c = self.paint[r as usize];
             for &i in self.members.of(r).iter().step_by(stride) {
                 px.push(i);
-                flat += sq_dist(self.sm.color(i), c);
-                if let Some(d) = self.sm.grain(i) {
+                flat += self.flat(i);
+                if let Some(d) = self.grain(i) {
                     noise[0] += d;
                     noise[1] += 1.0;
                 }
@@ -389,6 +466,7 @@ impl<'a> Ctx<'a> {
 
 /// Sample pixels of a region set, their squared error as flat fills, and the noise floor: the
 /// squared error any smooth fill leaves, from differences between neighboring pixels.
+#[derive(Clone)]
 struct Gathered {
     px: Vec<u32>,
     flat: f64,
@@ -570,19 +648,24 @@ fn settle(
         return;
     }
     let index = |r: u32| regions.binary_search(&r).expect("group member");
-    let all_px = ctx.gather(&regions, SAMPLES).px;
+    let all = ctx.gather(&regions, SAMPLES);
     let mut core = regions.clone();
     for pass in 0..CORE_PASSES {
         if *budget == 0 {
             return;
         }
         *budget -= 1;
-        let g = ctx.gather(&core, SAMPLES);
-        let Some(f) = fit(&g.px, ctx.sm, &core) else {
+        let g = if core == regions {
+            all.clone()
+        } else {
+            ctx.gather(&core, SAMPLES)
+        };
+        let pts = points(&g.px, ctx.sm);
+        let Some(f) = fit(&g.px, &pts, ctx.sm, &core) else {
             break;
         };
         if g.relaxed(f.sse, GROUP_RATIO) {
-            let mut f = robust(f, &points(&g.px, ctx.sm));
+            let mut f = robust(f, &pts);
             if let Some((pruned, pf)) = prune(&core, &f, &g.px, &regions, &links, ctx) {
                 (core, f) = (pruned, pf);
             }
@@ -610,16 +693,17 @@ fn settle(
             break;
         }
         // Outliers caught in a few members would tilt the fit that judges every member.
-        let f = robust(f, &points(&g.px, ctx.sm));
+        let f = robust(f, &pts);
         // Each member's error under this fit against its own flat band, over the whole group.
         let mut err = vec![[0f64; 5]; regions.len()];
-        for &i in &all_px {
+        let shade = f.gradient.shader();
+        for &i in &all.px {
             let k = index(ctx.sm.region[i as usize]);
             let c = ctx.sm.color(i);
-            err[k][0] += sq_dist(c, f.gradient.color_at(ctx.sm.pos(i)));
-            err[k][1] += sq_dist(c, ctx.paint[regions[k] as usize]);
+            err[k][0] += sq_dist(c, shade.at(ctx.sm.pos(i)));
+            err[k][1] += ctx.flat(i);
             err[k][2] += 1.0;
-            if let Some(d) = ctx.sm.grain(i) {
+            if let Some(d) = ctx.grain(i) {
                 err[k][3] += d;
                 err[k][4] += 1.0;
             }
@@ -689,15 +773,16 @@ fn prune(
 ) -> Option<(Vec<u32>, Fit)> {
     // Per member: gradient error, flat error, samples, grain sum, grain samples.
     let mut err = vec![[0f64; 5]; core.len()];
+    let shade = f.gradient.shader();
     for &i in px {
         let k = core
             .binary_search(&ctx.sm.region[i as usize])
             .expect("core member");
         let c = ctx.sm.color(i);
-        err[k][0] += sq_dist(c, f.gradient.color_at(ctx.sm.pos(i)));
-        err[k][1] += sq_dist(c, ctx.paint[core[k] as usize]);
+        err[k][0] += sq_dist(c, shade.at(ctx.sm.pos(i)));
+        err[k][1] += ctx.flat(i);
         err[k][2] += 1.0;
-        if let Some(d) = ctx.sm.grain(i) {
+        if let Some(d) = ctx.grain(i) {
             err[k][3] += d;
             err[k][4] += 1.0;
         }
@@ -721,9 +806,10 @@ fn prune(
         return None;
     }
     let g = ctx.gather(&next, SAMPLES);
-    let refit = fit(&g.px, ctx.sm, &next)?;
+    let pts = points(&g.px, ctx.sm);
+    let refit = fit(&g.px, &pts, ctx.sm, &next)?;
     g.relaxed(refit.sse, GROUP_RATIO)
-        .then(|| (next, robust(refit, &points(&g.px, ctx.sm))))
+        .then(|| (next, robust(refit, &pts)))
 }
 
 /// Widens a passing core with the members its first fit left out, and with soft neighbors in
@@ -758,10 +844,11 @@ fn grow(core: &mut Vec<u32>, f: &mut Fit, links: &[Link], ctx: &Ctx) {
         };
         let own = ctx.members.of(next);
         let (mut near, mut flat) = (0f64, 0f64);
+        let shade = f.gradient.shader();
         for &i in own.iter().step_by(own.len().div_ceil(SCREEN_SAMPLES)) {
             let c = ctx.sm.color(i);
-            near += sq_dist(c, f.gradient.color_at(ctx.sm.pos(i)));
-            flat += sq_dist(c, ctx.paint[next as usize]).max(EXPLAINED);
+            near += sq_dist(c, shade.at(ctx.sm.pos(i)));
+            flat += ctx.flat(i).max(EXPLAINED);
         }
         if near > SCREEN * flat {
             rejected.push(next);
@@ -777,21 +864,19 @@ fn grow(core: &mut Vec<u32>, f: &mut Fit, links: &[Link], ctx: &Ctx) {
         };
         // Error change in pixels: the core from its samples, scaled by their stride, and the
         // neighbor from its own denser samples, since a small one gets few in the union.
-        let change = |i: u32, before: [f32; 3]| {
-            let c = ctx.sm.color(i);
-            sq_dist(c, joined.gradient.color_at(ctx.sm.pos(i))) - sq_dist(c, before)
-        };
+        let joined_shade = joined.gradient.shader();
+        let after = |i: u32| sq_dist(ctx.sm.color(i), joined_shade.at(ctx.sm.pos(i)));
         let total: usize = union.iter().map(|&r| ctx.members.of(r).len()).sum();
         let core_change: f64 =
             g.px.iter()
                 .filter(|&&i| ctx.sm.region[i as usize] != next)
-                .map(|&i| change(i, f.gradient.color_at(ctx.sm.pos(i))))
+                .map(|&i| after(i) - sq_dist(ctx.sm.color(i), shade.at(ctx.sm.pos(i))))
                 .sum();
         let step = own.len().div_ceil(SAMPLES).max(1);
         let own_change: f64 = own
             .iter()
             .step_by(step)
-            .map(|&i| change(i, ctx.paint[next as usize]))
+            .map(|&i| after(i) - ctx.flat(i))
             .sum();
         if core_change * total.div_ceil(SAMPLES).max(1) as f64 + own_change * step as f64 <= 0.0 {
             *core = union;
@@ -881,36 +966,48 @@ struct Pt {
     c: [f32; 3],
 }
 
-/// Best linear or radial gradient through the pixels of the sorted `regions`.
-fn fit(px: &[u32], sm: &Samples, regions: &[u32]) -> Option<Fit> {
+/// Best linear or radial gradient through the pixels `px` (with their `points`) of the sorted
+/// `regions`.
+fn fit(px: &[u32], pts: &[Pt], sm: &Samples, regions: &[u32]) -> Option<Fit> {
     if px.len() < 8 {
         return None;
     }
-    let pts = points(px, sm);
-    let mut cands: Vec<Geometry> = linear_axis(&pts).into_iter().collect();
-    cands.extend(radial_axes(&pts));
-    cands.extend(radial_from_slopes(px, sm, regions, &pts));
+    let mut cands: Vec<Geometry> = linear_axis(pts).into_iter().collect();
+    cands.extend(radial_axes(pts));
+    cands.extend(radial_from_slopes(px, sm, regions, pts));
     // Two-stop fits rank the geometries; the best two get the full stop search.
-    // Big fits spread their candidates across threads; small ones run inside parallel callers.
-    let each = |n: usize, f: &(dyn Fn(usize) -> Option<Fit> + Sync)| -> Vec<Option<Fit>> {
-        if pts.len() >= 4096 {
-            par::map_range(n, f)
-        } else {
-            (0..n).map(f).collect()
+    let cc = sum_cc(pts, None);
+    let mut base = Moments::default();
+    for s in pts {
+        base.n += 1.0;
+        for k in 0..3 {
+            base.c[k] += s.c[k] as f64;
         }
-    };
-    let mut ranked: Vec<Fit> = each(cands.len(), &|k| profile(cands[k], &pts, 2, None))
-        .into_iter()
-        .flatten()
-        .collect();
-    ranked.sort_by(|a, b| a.sse.total_cmp(&b.sse));
-    ranked.truncate(2);
-    each(ranked.len(), &|k| {
-        profile(ranked[k].gradient.geometry, &pts, MAX_STOPS, None)
+    }
+    let big = pts.len() >= 4096;
+    let mut ranked: Vec<(f64, Spread)> = each(big, cands.len(), |k| {
+        let spread = Spread::new(cands[k], pts)?;
+        Some((spread.line_sse(pts, base, cc)?, spread))
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+    each(big, ranked.len().min(2), |k| {
+        ranked[k].1.binned(pts, None, cc).stops(MAX_STOPS)
     })
     .into_iter()
     .flatten()
     .min_by(|a, b| a.sse.total_cmp(&b.sse))
+}
+
+/// Maps `0..n` across threads for big fits; small ones run inside parallel callers.
+fn each<T: Send>(big: bool, n: usize, f: impl Fn(usize) -> T + Sync + Send) -> Vec<T> {
+    if big {
+        par::map_range(n, f)
+    } else {
+        (0..n).map(f).collect()
+    }
 }
 
 fn points(px: &[u32], sm: &Samples) -> Vec<Pt> {
@@ -954,7 +1051,8 @@ fn restop(geometry: Geometry, pts: &[Pt]) -> Option<Fit> {
 /// in a member) lose weight, so they cannot claim a stop the bulk of the pixels needs. The
 /// returned error stays the plain squared error over every pixel.
 fn robust(best: Fit, pts: &[Pt]) -> Fit {
-    let miss = |s: &Pt| sq_dist(s.c, best.gradient.color_at(s.p)) as f32;
+    let shade = best.gradient.shader();
+    let miss = |s: &Pt| sq_dist(s.c, shade.at(s.p)) as f32;
     // A strided probe decides whether outliers matter; most fits keep their stops.
     let probe: Vec<f32> = pts
         .iter()
@@ -979,11 +1077,10 @@ fn robust(best: Fit, pts: &[Pt]) -> Fit {
     let Some(f) = profile(best.gradient.geometry, pts, MAX_STOPS, Some(&wts)) else {
         return best;
     };
+    let shade = f.gradient.shader();
+    let sse = pts.iter().map(|s| sq_dist(s.c, shade.at(s.p))).sum();
     Fit {
-        sse: pts
-            .iter()
-            .map(|s| sq_dist(s.c, f.gradient.color_at(s.p)))
-            .sum(),
+        sse,
         gradient: f.gradient,
     }
 }
@@ -1067,19 +1164,22 @@ fn top_eigenvector([a, b, c]: [f64; 3]) -> Option<[f64; 2]> {
 /// Radial geometries centered on the brightest and darkest spots: the ellipse of the
 /// pixels nearest in color to the extreme, and a circle with the same center.
 fn radial_axes(pts: &[Pt]) -> Vec<Geometry> {
-    let lumas: Vec<f32> = pts
+    // Non-negative floats order like their bit patterns, and integers select faster.
+    let lumas: Vec<u32> = pts
         .iter()
-        .map(|s| 0.299 * s.c[0] + 0.587 * s.c[1] + 0.114 * s.c[2])
+        .map(|s| (0.299 * s.c[0] + 0.587 * s.c[1] + 0.114 * s.c[2]).to_bits())
         .collect();
     let mut sorted = lumas.clone();
     let k = (pts.len() / 50).max(1);
-    let hi = *sorted
-        .select_nth_unstable_by(pts.len() - k, f32::total_cmp)
-        .1;
-    let lo = *sorted.select_nth_unstable_by(k - 1, f32::total_cmp).1;
+    let (below, &mut hi, _) = sorted.select_nth_unstable(pts.len() - k);
+    // The low quantile lies among the values below the high one.
+    let lo = *below.select_nth_unstable(k - 1).1;
+    // Positions relative to one pixel keep the moments below well conditioned.
+    let origin = pts[0].p.map(f64::from);
+    let mut d2: Vec<u32> = Vec::with_capacity(pts.len());
     let mut out = Vec::new();
     for bright in [true, false] {
-        let extreme = |l: f32| if bright { l >= hi } else { l <= lo };
+        let extreme = |l: u32| if bright { l >= hi } else { l <= lo };
         let mut cc = [0f64; 3];
         let mut cnt = 0f64;
         for (s, _) in pts.iter().zip(&lumas).filter(|&(_, &l)| extreme(l)) {
@@ -1094,35 +1194,32 @@ fn radial_axes(pts: &[Pt]) -> Vec<Geometry> {
         }
         let cc = cc.map(|v| (v / cnt) as f32);
         // The quarter of pixels nearest in color outline the innermost iso-contours.
-        let d2: Vec<f32> = pts.iter().map(|s| sq_dist(s.c, cc) as f32).collect();
-        let mut sorted = d2.clone();
-        let q = (pts.len() / 4).max(1) - 1;
-        let limit = *sorted.select_nth_unstable_by(q, f32::total_cmp).1;
-        let inner: Vec<P> = pts
-            .iter()
-            .zip(&d2)
-            .filter(|&(_, &d)| d <= limit)
-            .map(|(s, _)| s.p)
-            .collect();
-        if inner.len() < 8 {
+        d2.clear();
+        d2.extend(pts.iter().map(|s| (sq_dist(s.c, cc) as f32).to_bits()));
+        sorted.clone_from(&d2);
+        let limit = *sorted.select_nth_unstable((pts.len() / 4).max(1) - 1).1;
+        // Count, Σx, Σy, Σxx, Σxy, Σyy of those pixels.
+        let mut m = [0f64; 6];
+        for (s, &d) in pts.iter().zip(&d2) {
+            let w = f64::from(u8::from(d <= limit));
+            let (x, y) = (s.p[0] as f64 - origin[0], s.p[1] as f64 - origin[1]);
+            m[0] += w;
+            m[1] += w * x;
+            m[2] += w * y;
+            m[3] += w * x * x;
+            m[4] += w * x * y;
+            m[5] += w * y * y;
+        }
+        if m[0] < 8.0 {
             continue;
         }
-        let m = inner.len() as f64;
-        let cx = inner.iter().map(|p| p[0] as f64).sum::<f64>() / m;
-        let cy = inner.iter().map(|p| p[1] as f64).sum::<f64>() / m;
-        let (mut a, mut b, mut c) = (0.25f64, 0f64, 0.25f64);
-        for p in &inner {
-            let (dx, dy) = (p[0] as f64 - cx, p[1] as f64 - cy);
-            a += dx * dx / m;
-            b += dx * dy / m;
-            c += dy * dy / m;
-        }
-        let iso = 0.5 * (a + c);
-        for cov in [[a, b, c], [iso, 0.0, iso]] {
-            if let Some(g) = radial_from_cov([cx, cy], cov, pts) {
-                out.push(g);
-            }
-        }
+        let (cx, cy) = (m[1] / m[0], m[2] / m[0]);
+        let cov = [
+            0.25 + m[3] / m[0] - cx * cx,
+            m[4] / m[0] - cx * cy,
+            0.25 + m[5] / m[0] - cy * cy,
+        ];
+        out.extend(radials([origin[0] + cx, origin[1] + cy], cov, pts));
     }
     out
 }
@@ -1134,33 +1231,38 @@ fn radial_axes(pts: &[Pt]) -> Vec<Geometry> {
 fn radial_from_slopes(px: &[u32], sm: &Samples, regions: &[u32], pts: &[Pt]) -> Vec<Geometry> {
     let axis = color_axis(pts);
     let (w, h) = (sm.w as i64, (sm.rgb.len() / sm.w) as i64);
-    let inside = |x: i64, y: i64| {
-        x >= 0
-            && y >= 0
-            && x < w
-            && y < h
-            && regions
-                .binary_search(&sm.region[(y * w + x) as usize])
-                .is_ok()
+    // Whether a pixel lies in the region set; most share the region of the pixel they neighbor.
+    let inside = |x: i64, y: i64, own: u32| {
+        x >= 0 && y >= 0 && x < w && y < h && {
+            let r = sm.region[(y * w + x) as usize];
+            r == own || regions.binary_search(&r).is_ok()
+        }
     };
     let value = |x: i64, y: i64| {
         let c = sm.rgb[(y * w + x) as usize];
         axis[0] * c[0] as f64 + axis[1] * c[1] as f64 + axis[2] * c[2] as f64
     };
     // Interior slopes only: a neighbor across a region border would read the edge instead.
-    let mut slopes: Vec<([f64; 2], [f64; 2])> = Vec::new();
+    // Position, slope, and slope length.
+    let mut slopes: Vec<([f64; 2], [f64; 2], f64)> = Vec::new();
     // Neighbor reads scatter across the image; a few hundred slopes pin the center well.
     for &i in px.iter().step_by(px.len().div_ceil(SLOPE_SAMPLES)) {
-        let (x, y) = ((i as usize % sm.w) as i64, (i as usize / sm.w) as i64);
-        if !(inside(x - 1, y) && inside(x + 1, y) && inside(x, y - 1) && inside(x, y + 1)) {
+        let (x, y) = ((i % w as u32) as i64, (i / w as u32) as i64);
+        let own = sm.region[i as usize];
+        if !(inside(x - 1, y, own)
+            && inside(x + 1, y, own)
+            && inside(x, y - 1, own)
+            && inside(x, y + 1, own))
+        {
             continue;
         }
         let g = [
             0.5 * (value(x + 1, y) - value(x - 1, y)),
             0.5 * (value(x, y + 1) - value(x, y - 1)),
         ];
-        if g[0].hypot(g[1]) > 0.25 {
-            slopes.push(([x as f64 + 0.5, y as f64 + 0.5], g));
+        let len2 = g[0] * g[0] + g[1] * g[1];
+        if len2 > 0.25 * 0.25 {
+            slopes.push(([x as f64 + 0.5, y as f64 + 0.5], g, len2.sqrt()));
         }
     }
     if slopes.len() < 16 {
@@ -1173,17 +1275,17 @@ fn radial_from_slopes(px: &[u32], sm: &Samples, regions: &[u32], pts: &[Pt]) -> 
         let inv = inverse_sym(shape);
         let mut m = [0f64; 3];
         let mut rhs = [0f64; 2];
-        for (p, g) in &slopes {
+        for &(p, g, wgt) in &slopes {
             let d = [inv[0] * g[0] + inv[1] * g[1], inv[1] * g[0] + inv[2] * g[1]];
-            let len = d[0].hypot(d[1]).max(1e-12);
-            let wgt = g[0].hypot(g[1]);
-            let n = [-d[1] / len, d[0] / len];
-            m[0] += wgt * n[0] * n[0];
-            m[1] += wgt * n[0] * n[1];
-            m[2] += wgt * n[1] * n[1];
+            // The line's normal is perp(d) / |d|; its square folds into one weight, unrooted.
+            let k = wgt / (d[0] * d[0] + d[1] * d[1]).max(1e-24);
+            let n = [-d[1], d[0]];
+            m[0] += k * n[0] * n[0];
+            m[1] += k * n[0] * n[1];
+            m[2] += k * n[1] * n[1];
             let np = n[0] * p[0] + n[1] * p[1];
-            rhs[0] += wgt * n[0] * np;
-            rhs[1] += wgt * n[1] * np;
+            rhs[0] += k * n[0] * np;
+            rhs[1] += k * n[1] * np;
         }
         let det = m[0] * m[2] - m[1] * m[1];
         let tr = m[0] + m[2];
@@ -1198,23 +1300,22 @@ fn radial_from_slopes(px: &[u32], sm: &Samples, regions: &[u32], pts: &[Pt]) -> 
         center = Some(c);
         // A from directions: (A q) × g = 0 is linear in (a, b, d).
         let mut n3 = [[0f64; 3]; 3];
-        for (p, g) in &slopes {
+        for &(p, g, len) in &slopes {
             let q = [p[0] - c[0], p[1] - c[1]];
-            let s = q[0].hypot(q[1]) * g[0].hypot(g[1]);
-            if s < 1e-9 {
+            // Each row is normalized by |q| |g|; its square scales the outer product, unrooted.
+            let s2 = (q[0] * q[0] + q[1] * q[1]) * (len * len);
+            if s2 < 1e-18 {
                 continue;
             }
-            let r = [
-                q[0] * g[1] / s,
-                (q[1] * g[1] - q[0] * g[0]) / s,
-                -q[1] * g[0] / s,
-            ];
+            let k = 1.0 / s2;
+            let r = [q[0] * g[1], q[1] * g[1] - q[0] * g[0], -q[1] * g[0]];
             for a in 0..3 {
-                for b in 0..3 {
-                    n3[a][b] += r[a] * r[b];
+                for b in a..3 {
+                    n3[a][b] += k * r[a] * r[b];
                 }
             }
         }
+        mirror(&mut n3);
         match smallest_eigenvector(n3) {
             Some([a, b, d]) => {
                 let (a, b, d) = if a < 0.0 { (-a, -b, -d) } else { (a, b, d) };
@@ -1228,11 +1329,14 @@ fn radial_from_slopes(px: &[u32], sm: &Samples, regions: &[u32], pts: &[Pt]) -> 
     let Some(c) = center else {
         return Vec::new();
     };
-    let inv = inverse_sym(shape);
-    [inv, [1.0, 0.0, 1.0]]
-        .into_iter()
-        .filter_map(|cov| radial_from_cov(c, cov, pts))
-        .collect()
+    radials(c, inverse_sym(shape), pts)
+}
+
+/// Fills the lower triangle of a symmetric matrix from its upper one.
+fn mirror(m: &mut [[f64; 3]; 3]) {
+    m[1][0] = m[0][1];
+    m[2][0] = m[0][2];
+    m[2][1] = m[1][2];
 }
 
 /// Principal axis of the pixels' colors (unit length).
@@ -1241,18 +1345,20 @@ fn color_axis(pts: &[Pt]) -> [f64; 3] {
     let mut mean = [0f64; 3];
     for &Pt { c, .. } in pts {
         for k in 0..3 {
-            mean[k] += c[k] as f64 / n;
+            mean[k] += c[k] as f64;
         }
     }
+    let mean = mean.map(|v| v / n);
     let mut cov = [[0f64; 3]; 3];
     for &Pt { c, .. } in pts {
         let d = [0, 1, 2].map(|k| c[k] as f64 - mean[k]);
         for a in 0..3 {
-            for b in 0..3 {
+            for b in a..3 {
                 cov[a][b] += d[a] * d[b];
             }
         }
     }
+    mirror(&mut cov);
     let mut v = [0.577, 0.577, 0.577];
     for _ in 0..24 {
         let nv = [0, 1, 2].map(|a| cov[a][0] * v[0] + cov[a][1] * v[1] + cov[a][2] * v[2]);
@@ -1310,29 +1416,44 @@ fn smallest_eigenvector(mut m: [[f64; 3]; 3]) -> Option<[f64; 3]> {
     e.iter().all(|x| x.is_finite()).then_some(e)
 }
 
-/// Ellipse axes from a covariance, scaled so the farthest pixel sits at `t = 1`.
-fn radial_from_cov(c: [f64; 2], [a, b, cc]: [f64; 3], pts: &[Pt]) -> Option<Geometry> {
-    let v1 = top_eigenvector([a, b, cc])?;
+/// The ellipse of a covariance and the circle, both centered at `c` and scaled so the farthest
+/// pixel sits at `t = 1`. One pass over the pixels sizes both.
+fn radials(c: [f64; 2], [a, b, cc]: [f64; 3], pts: &[Pt]) -> Vec<Geometry> {
+    // Unit major axis and both axis lengths; the circle's are the plain unit axes.
+    let circle = ([1.0, 0.0], 1.0, 1.0);
+    let ellipse = top_eigenvector([a, b, cc]).map(|v1| {
+        let half = 0.5 * (a - cc);
+        let root = (half * half + b * b).sqrt();
+        let (l1, l2) = (0.5 * (a + cc) + root, (0.5 * (a + cc) - root).max(1e-6));
+        (v1, l1.sqrt(), l2.sqrt())
+    });
+    let (v1, s1, s2) = ellipse.unwrap_or(circle);
     let v2 = [-v1[1], v1[0]];
-    let half = 0.5 * (a - cc);
-    let root = (half * half + b * b).sqrt();
-    let (l1, l2) = (0.5 * (a + cc) + root, (0.5 * (a + cc) - root).max(1e-6));
-    let (s1, s2) = (l1.sqrt(), l2.sqrt());
-    let mut dmax = 0f64;
+    // Ellipse coordinates scale the eigenvectors by the inverse axis lengths.
+    let (w1, w2) = (v1.map(|x| x / s1), v2.map(|x| x / s2));
+    // The farthest squared radii, rooted once.
+    let (mut e2, mut r2) = (0f64, 0f64);
     for &Pt { p, .. } in pts {
         let q = [p[0] as f64 - c[0], p[1] as f64 - c[1]];
-        let u = (q[0] * v1[0] + q[1] * v1[1]) / s1;
-        let v = (q[0] * v2[0] + q[1] * v2[1]) / s2;
-        dmax = dmax.max(u.hypot(v));
+        let u = q[0] * w1[0] + q[1] * w1[1];
+        let v = q[0] * w2[0] + q[1] * w2[1];
+        e2 = e2.max(u * u + v * v);
+        r2 = r2.max(q[0] * q[0] + q[1] * q[1]);
     }
-    if dmax < 1e-6 {
-        return None;
-    }
-    let axis = |v: [f64; 2], s: f64| [(v[0] * s * dmax) as f32, (v[1] * s * dmax) as f32];
-    Some(Geometry::Radial {
-        center: [c[0] as f32, c[1] as f32],
-        axes: [axis(v1, s1), axis(v2, s2)],
-    })
+    let center = [c[0] as f32, c[1] as f32];
+    let radial = |(v1, s1, s2): ([f64; 2], f64, f64), dmax: f64| {
+        let v2 = [-v1[1], v1[0]];
+        let axis = |v: [f64; 2], s: f64| [(v[0] * s * dmax) as f32, (v[1] * s * dmax) as f32];
+        Geometry::Radial {
+            center,
+            axes: [axis(v1, s1), axis(v2, s2)],
+        }
+    };
+    let (e, r) = (e2.sqrt(), r2.sqrt());
+    let mut out = Vec::with_capacity(2);
+    out.extend(ellipse.filter(|_| e >= 1e-6).map(|el| radial(el, e)));
+    out.extend((r >= 1e-6).then(|| radial(circle, r)));
+    out
 }
 
 /// Per-bin moments over the normalized parameter `u`: count, Σu, Σu², Σc, Σuc.
@@ -1343,6 +1464,32 @@ struct Moments {
     uu: f64,
     c: [f64; 3],
     uc: [f64; 3],
+}
+
+impl Moments {
+    fn add(&mut self, c: [f32; 3], u: f64, w: f64) {
+        self.n += w;
+        self.u += w * u;
+        self.uu += w * u * u;
+        for (k, &ck) in c.iter().enumerate() {
+            let ck = ck as f64;
+            self.c[k] += w * ck;
+            self.uc[k] += w * u * ck;
+        }
+    }
+}
+
+impl std::ops::Add for Moments {
+    type Output = Moments;
+    fn add(self, o: Moments) -> Moments {
+        Moments {
+            n: self.n + o.n,
+            u: self.u + o.u,
+            uu: self.uu + o.uu,
+            c: [0, 1, 2].map(|k| self.c[k] + o.c[k]),
+            uc: [0, 1, 2].map(|k| self.uc[k] + o.uc[k]),
+        }
+    }
 }
 
 impl std::ops::Sub for Moments {
@@ -1361,167 +1508,311 @@ impl std::ops::Sub for Moments {
 /// Fits piecewise-linear stops along `g` over the pixels' parameter range, choosing 2 up to
 /// `max_stops` stops, with optional per-pixel weights. The error is the weighted one.
 fn profile(g: Geometry, pts: &[Pt], max_stops: usize, wts: Option<&[f32]>) -> Option<Fit> {
-    let ts: Vec<f32> = pts.iter().map(|s| g.t(s.p)).collect();
-    let (lo, hi) = ts
-        .iter()
-        .fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), &t| {
-            (a.min(t), b.max(t))
-        });
-    let span = hi - lo;
-    if span.is_nan() || span <= 1e-4 {
-        return None;
-    }
-    // Linear axes span exactly 0..1; radial ones start where the data does.
-    let lo = if matches!(g, Geometry::Radial { .. }) {
-        lo.max(0.0)
-    } else {
-        0.0
-    };
-    let hi = hi.max(lo + 1e-4);
-    let range = hi - lo;
-    let mut bins = [Moments::default(); BINS];
-    let mut total_cc = 0f64;
-    for (i, (s, &t)) in pts.iter().zip(&ts).enumerate() {
-        let u = ((t - lo) / range).clamp(0.0, 1.0) as f64;
-        let w = wts.map_or(1.0, |w| w[i] as f64);
-        let b = &mut bins[((u * BINS as f64) as usize).min(BINS - 1)];
-        b.n += w;
-        b.u += w * u;
-        b.uu += w * u * u;
-        for (k, &ck) in s.c.iter().enumerate() {
-            let ck = ck as f64;
-            b.c[k] += w * ck;
-            b.uc[k] += w * u * ck;
-            total_cc += w * ck * ck;
-        }
-    }
-    let mut prefix = vec![Moments::default(); BINS + 1];
-    for b in 0..BINS {
-        let m = bins[b];
-        let p = prefix[b];
-        prefix[b + 1] = Moments {
-            n: p.n + m.n,
-            u: p.u + m.u,
-            uu: p.uu + m.uu,
-            c: [0, 1, 2].map(|k| p.c[k] + m.c[k]),
-            uc: [0, 1, 2].map(|k| p.uc[k] + m.uc[k]),
-        };
-    }
-    let ridge = 1e-6 * pts.len() as f64 + 1e-9;
-    let solve = |knots: &[usize]| solve_stops(knots, &prefix, total_cc, ridge);
+    Spread::new(g, pts)?
+        .binned(pts, wts, sum_cc(pts, wts))
+        .stops(max_stops)
+}
 
-    // Greedy knots: each added stop goes where it helps most, then earlier knots re-settle.
-    let mut best = solve(&[0, BINS])?;
-    let mut best_knots = vec![0, BINS];
-    // Knot sets are tried in one scratch buffer.
-    let mut trial: Vec<usize> = Vec::with_capacity(MAX_STOPS);
-    while best_knots.len() < max_stops {
-        let mut cand: Option<(usize, Solved)> = None;
-        for k in 1..BINS {
-            if best_knots.contains(&k) {
-                continue;
-            }
-            trial.clone_from(&best_knots);
-            trial.insert(trial.partition_point(|&x| x < k), k);
-            if let Some(s) = solve(&trial)
-                && cand.as_ref().is_none_or(|c| s.1 < c.1.1)
-            {
-                cand = Some((k, s));
+/// Weighted sum of squared color channels: the part of every stop solve's error that does not
+/// depend on the geometry, so one pass serves all of a fit's candidates.
+fn sum_cc(pts: &[Pt], wts: Option<&[f32]>) -> f64 {
+    let mut total = 0f64;
+    for (i, s) in pts.iter().enumerate() {
+        let w = wts.map_or(1.0, |w| w[i] as f64);
+        for &ck in &s.c {
+            let ck = ck as f64;
+            total += w * ck * ck;
+        }
+    }
+    total
+}
+
+/// Ridge that keeps empty spans of a stop solve continuous.
+fn ridge(n: usize) -> f64 {
+    1e-6 * n as f64 + 1e-9
+}
+
+/// The pixels' parameters along a geometry, and the span `lo..lo + range` its stops cover.
+struct Spread {
+    geometry: Geometry,
+    ts: Vec<f32>,
+    lo: f32,
+    range: f32,
+}
+
+impl Spread {
+    fn new(g: Geometry, pts: &[Pt]) -> Option<Self> {
+        let param = Param::new(g);
+        let ts: Vec<f32> = pts.iter().map(|s| param.at(s.p)).collect();
+        let (lo, hi) = ts
+            .iter()
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), &t| {
+                (a.min(t), b.max(t))
+            });
+        let span = hi - lo;
+        if span.is_nan() || span <= 1e-4 {
+            return None;
+        }
+        // Linear axes span exactly 0..1; radial ones start where the data does.
+        let lo = if matches!(g, Geometry::Radial { .. }) {
+            lo.max(0.0)
+        } else {
+            0.0
+        };
+        let hi = hi.max(lo + 1e-4);
+        Some(Self {
+            geometry: g,
+            ts,
+            lo,
+            range: hi - lo,
+        })
+    }
+
+    /// Each pixel's parameter normalized to `u` in 0..=1.
+    fn us(&self) -> impl Iterator<Item = f64> + '_ {
+        let scale = 1.0 / self.range;
+        self.ts
+            .iter()
+            .map(move |&t| ((t - self.lo) * scale).clamp(0.0, 1.0) as f64)
+    }
+
+    /// Error of the best two-stop (straight) fit, from the pixels' totals alone: geometries
+    /// are ranked by it before the best get bins and the full stop search. `base` holds the
+    /// geometry-free totals (count and colors) of `pts`.
+    fn line_sse(&self, pts: &[Pt], base: Moments, total_cc: f64) -> Option<f64> {
+        let mut sum = base;
+        for (s, u) in pts.iter().zip(self.us()) {
+            sum.u += u;
+            sum.uu += u * u;
+            for k in 0..3 {
+                sum.uc[k] += u * s.c[k] as f64;
             }
         }
-        let Some((added, mut s)) = cand else {
-            break;
-        };
-        let mut knots = best_knots.clone();
-        knots.insert(knots.partition_point(|&x| x < added), added);
-        // One coordinate pass over the interior knots.
-        for j in 1..knots.len() - 1 {
-            for k in knots[j - 1] + 1..knots[j + 1] {
-                trial.clone_from(&knots);
-                trial[j] = k;
-                if let Some(t) = solve(&trial)
-                    && t.1 < s.1
-                {
-                    s = t;
-                    knots[j] = k;
+        let sse = Normal::new(&[0, BINS], |_, _| sum, ridge(pts.len())).sse(total_cc)?;
+        Some(sse.max(0.0))
+    }
+
+    /// `total_cc` is `sum_cc` of the same pixels and weights.
+    fn binned(&self, pts: &[Pt], wts: Option<&[f32]>, total_cc: f64) -> Binned {
+        let mut bins = [Moments::default(); BINS];
+        let bin = |u: f64| ((u * BINS as f64) as usize).min(BINS - 1);
+        match wts {
+            Some(wts) => {
+                for ((s, u), &w) in pts.iter().zip(self.us()).zip(wts) {
+                    bins[bin(u)].add(s.c, u, w as f64);
+                }
+            }
+            None => {
+                for (s, u) in pts.iter().zip(self.us()) {
+                    bins[bin(u)].add(s.c, u, 1.0);
                 }
             }
         }
-        if s.1 >= STOP_GAIN * best.1 {
-            break;
+        let mut prefix = [Moments::default(); BINS + 1];
+        for b in 0..BINS {
+            prefix[b + 1] = prefix[b] + bins[b];
         }
-        best = s;
-        best_knots = knots;
+        Binned {
+            geometry: self.geometry,
+            lo: self.lo,
+            range: self.range,
+            prefix,
+            total_cc,
+            ridge: ridge(pts.len()),
+        }
     }
-    let stops = best_knots
-        .iter()
-        .enumerate()
-        .map(|(j, &k)| Stop {
-            offset: lo + range * k as f32 / BINS as f32,
-            color: best.0[j].map(|v| v.clamp(0.0, 255.0) as f32),
-        })
-        .collect();
-    Some(Fit {
-        gradient: Gradient { geometry: g, stops },
-        sse: best.1.max(0.0),
-    })
 }
 
-/// Stop colors for a knot set and their squared error.
-type Solved = ([[f64; 3]; MAX_STOPS], f64);
+/// Pixels binned along a geometry's normalized parameter `u` (0..=1 over `lo..lo + range`):
+/// all a stop solve needs, so one pass over the pixels serves any number of knot sets.
+struct Binned {
+    geometry: Geometry,
+    lo: f32,
+    range: f32,
+    /// Moments of bins `0..b` at index `b`.
+    prefix: [Moments; BINS + 1],
+    total_cc: f64,
+    ridge: f64,
+}
 
-/// Least-squares stop colors for knots at the given bin boundaries (hat basis), with a tiny
-/// smoothness ridge so empty spans stay continuous. Returns the colors and the squared error.
-fn solve_stops(knots: &[usize], prefix: &[Moments], total_cc: f64, ridge: f64) -> Option<Solved> {
-    let m = knots.len();
-    let mut diag = [0f64; MAX_STOPS];
-    let mut off = [0f64; MAX_STOPS];
-    let mut rhs = [[0f64; 3]; MAX_STOPS];
-    for j in 0..m - 1 {
-        let s = prefix[knots[j + 1]] - prefix[knots[j]];
-        let k0 = knots[j] as f64 / BINS as f64;
-        let len = (knots[j + 1] - knots[j]) as f64 / BINS as f64;
-        // Local coordinate v = (u - k0) / len: φ_j = 1 - v, φ_{j+1} = v.
-        let sv = (s.u - s.n * k0) / len;
-        let svv = (s.uu - 2.0 * k0 * s.u + s.n * k0 * k0) / (len * len);
-        diag[j] += s.n - 2.0 * sv + svv + ridge;
-        off[j] += sv - svv - ridge;
-        diag[j + 1] += svv + ridge;
-        for (k, (&uc, &c)) in s.uc.iter().zip(&s.c).enumerate() {
-            let svc = (uc - k0 * c) / len;
-            rhs[j][k] += c - svc;
-            rhs[j + 1][k] += svc;
+impl Binned {
+    fn normal(&self, knots: &[usize]) -> Normal {
+        Normal::new(knots, |a, b| self.prefix[b] - self.prefix[a], self.ridge)
+    }
+
+    fn sse(&self, knots: &[usize]) -> Option<f64> {
+        self.normal(knots).sse(self.total_cc)
+    }
+
+    /// Greedy knots: each added stop goes where it helps most, then earlier knots re-settle.
+    /// The search compares errors alone; the chosen knots get their colors at the end.
+    fn stops(&self, max_stops: usize) -> Option<Fit> {
+        let mut best = self.sse(&[0, BINS])?;
+        let mut best_knots = vec![0, BINS];
+        // Knot sets are tried in one scratch buffer.
+        let mut trial: Vec<usize> = Vec::with_capacity(MAX_STOPS);
+        while best_knots.len() < max_stops {
+            let mut cand: Option<(usize, f64)> = None;
+            for k in 1..BINS {
+                if best_knots.contains(&k) {
+                    continue;
+                }
+                trial.clone_from(&best_knots);
+                trial.insert(trial.partition_point(|&x| x < k), k);
+                if let Some(s) = self.sse(&trial)
+                    && cand.is_none_or(|c| s < c.1)
+                {
+                    cand = Some((k, s));
+                }
+            }
+            let Some((added, mut s)) = cand else {
+                break;
+            };
+            let mut knots = best_knots.clone();
+            let at = knots.partition_point(|&x| x < added);
+            knots.insert(at, added);
+            // One coordinate pass over the interior knots. The added knot is already the best
+            // among the others as they stand, so its scan only runs once an earlier knot moved.
+            let mut moved = false;
+            for j in 1..knots.len() - 1 {
+                if j == at && !moved {
+                    continue;
+                }
+                for k in knots[j - 1] + 1..knots[j + 1] {
+                    trial.clone_from(&knots);
+                    trial[j] = k;
+                    if let Some(t) = self.sse(&trial)
+                        && t < s
+                    {
+                        s = t;
+                        knots[j] = k;
+                        moved = true;
+                    }
+                }
+            }
+            if s >= STOP_GAIN * best {
+                break;
+            }
+            best = s;
+            best_knots = knots;
         }
+        let colors = self.normal(&best_knots).colors()?;
+        let stops = best_knots
+            .iter()
+            .zip(colors)
+            .map(|(&k, color)| Stop {
+                offset: self.lo + self.range * k as f32 / BINS as f32,
+                color: color.map(|v| v.clamp(0.0, 255.0) as f32),
+            })
+            .collect();
+        Some(Fit {
+            gradient: Gradient {
+                geometry: self.geometry,
+                stops,
+            },
+            sse: best.max(0.0),
+        })
     }
-    // Thomas algorithm on the symmetric tridiagonal system.
-    let mut cp = [0f64; MAX_STOPS];
-    let mut dp = [[0f64; 3]; MAX_STOPS];
-    let mut denom = diag[0];
-    if denom.abs() < 1e-12 {
-        return None;
+}
+
+/// `BINS / span` for spans of `0..=BINS` bins.
+const INV_SPAN: [f64; BINS + 1] = {
+    let mut t = [0.0; BINS + 1];
+    let mut i = 1;
+    while i <= BINS {
+        t[i] = BINS as f64 / i as f64;
+        i += 1;
     }
-    cp[0] = off[0] / denom;
-    dp[0] = rhs[0].map(|v| v / denom);
-    for j in 1..m {
-        denom = diag[j] - off[j - 1] * cp[j - 1];
-        if denom.abs() < 1e-12 {
-            return None;
+    t
+};
+
+/// Normal equations of least-squares stop colors for knots at bin boundaries (hat basis): a
+/// symmetric tridiagonal matrix and one right-hand side per channel, with a tiny smoothness
+/// ridge so empty spans stay continuous.
+struct Normal {
+    m: usize,
+    diag: [f64; MAX_STOPS],
+    off: [f64; MAX_STOPS],
+    rhs: [[f64; 3]; MAX_STOPS],
+}
+
+impl Normal {
+    /// `span(a, b)` sums the moments of bins `a..b`.
+    fn new(knots: &[usize], span: impl Fn(usize, usize) -> Moments, ridge: f64) -> Self {
+        let m = knots.len();
+        let mut diag = [0f64; MAX_STOPS];
+        let mut off = [0f64; MAX_STOPS];
+        let mut rhs = [[0f64; 3]; MAX_STOPS];
+        for j in 0..m - 1 {
+            let s = span(knots[j], knots[j + 1]);
+            let k0 = knots[j] as f64 / BINS as f64;
+            // Local coordinate v = (u - k0) / len: φ_j = 1 - v, φ_{j+1} = v.
+            let inv = INV_SPAN[knots[j + 1] - knots[j]];
+            let sv = (s.u - s.n * k0) * inv;
+            let svv = (s.uu - 2.0 * k0 * s.u + s.n * k0 * k0) * (inv * inv);
+            diag[j] += s.n - 2.0 * sv + svv + ridge;
+            off[j] += sv - svv - ridge;
+            diag[j + 1] += svv + ridge;
+            for (k, (&uc, &c)) in s.uc.iter().zip(&s.c).enumerate() {
+                let svc = (uc - k0 * c) * inv;
+                rhs[j][k] += c - svc;
+                rhs[j + 1][k] += svc;
+            }
         }
-        cp[j] = if j + 1 < m { off[j] / denom } else { 0.0 };
-        dp[j] = [0, 1, 2].map(|k| (rhs[j][k] - off[j - 1] * dp[j - 1][k]) / denom);
+        Self { m, diag, off, rhs }
     }
-    let mut x = [[0f64; 3]; MAX_STOPS];
-    x[m - 1] = dp[m - 1];
-    for j in (0..m - 1).rev() {
-        x[j] = [0, 1, 2].map(|k| dp[j][k] - cp[j] * x[j + 1][k]);
-    }
-    let mut sse = total_cc;
-    for j in 0..m {
-        for k in 0..3 {
-            sse -= x[j][k] * rhs[j][k];
+
+    /// Squared error of the least-squares colors: `total_cc` less `rhsᵀ A⁻¹ rhs`. An LDLᵀ
+    /// factorization in continuants (`f[j + 1] / f[j]` is the j-th pivot) leaves no chain of
+    /// divisions, and no colors are solved for. `None` for a singular system.
+    fn sse(&self, total_cc: f64) -> Option<f64> {
+        let (diag, off, rhs) = (&self.diag, &self.off, &self.rhs);
+        let mut f = [1.0, diag[0], 0.0, 0.0, 0.0];
+        // Forward-substituted right-hand sides, scaled by `f[j]`.
+        let mut z = rhs[0];
+        let mut sse = total_cc;
+        for j in 0..self.m {
+            if j > 0 {
+                f[j + 1] = diag[j] * f[j] - off[j - 1] * off[j - 1] * f[j - 1];
+                z = [0, 1, 2].map(|k| rhs[j][k] * f[j] - off[j - 1] * z[k]);
+            }
+            if f[j + 1].abs() < 1e-12 * f[j].abs() {
+                return None;
+            }
+            sse -= (z[0] * z[0] + z[1] * z[1] + z[2] * z[2]) / (f[j] * f[j + 1]);
         }
+        Some(sse)
     }
-    Some((x, sse))
+
+    /// The least-squares stop colors (Thomas algorithm). `None` for a singular system.
+    fn colors(&self) -> Option<[[f64; 3]; MAX_STOPS]> {
+        let (m, diag, off, rhs) = (self.m, &self.diag, &self.off, &self.rhs);
+        let mut cp = [0f64; MAX_STOPS];
+        let mut dp = [[0f64; 3]; MAX_STOPS];
+        for j in 0..m {
+            let denom = if j == 0 {
+                diag[0]
+            } else {
+                diag[j] - off[j - 1] * cp[j - 1]
+            };
+            if denom.abs() < 1e-12 {
+                return None;
+            }
+            let inv = 1.0 / denom;
+            cp[j] = if j + 1 < m { off[j] * inv } else { 0.0 };
+            dp[j] = if j == 0 {
+                rhs[0].map(|v| v * inv)
+            } else {
+                [0, 1, 2].map(|k| (rhs[j][k] - off[j - 1] * dp[j - 1][k]) * inv)
+            };
+        }
+        let mut x = [[0f64; 3]; MAX_STOPS];
+        x[m - 1] = dp[m - 1];
+        for j in (0..m - 1).rev() {
+            x[j] = [0, 1, 2].map(|k| dp[j][k] - cp[j] * x[j + 1][k]);
+        }
+        Some(x)
+    }
 }
 
 #[cfg(test)]
@@ -1552,7 +1843,7 @@ mod tests {
             rgb: &r.rgb,
             region: &region,
         };
-        fit(&px, &sm, &[0]).expect("fit")
+        fit(&px, &points(&px, &sm), &sm, &[0]).expect("fit")
     }
 
     #[test]
@@ -1684,7 +1975,7 @@ mod tests {
             region: &region,
         };
         let pts = points(&px, &sm);
-        let plain = fit(&px, &sm, &[0]).expect("fit");
+        let plain = fit(&px, &pts, &sm, &[0]).expect("fit");
         let ramp_error = |f: &Fit| -> f64 {
             pts.iter()
                 .filter(|s| !blob(s.p[0], s.p[1]))
@@ -1779,5 +2070,115 @@ mod tests {
         let flat = trace(true);
         assert_eq!(flat.stats.gradients, 0);
         assert!(!flat.svg.contains("Gradient"));
+    }
+    /// Noisy samples of a bent three-color ramp over a 40×30 patch, deterministic.
+    fn ramp_points() -> Vec<Pt> {
+        let mut seed = 7u32;
+        let mut noise = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1u32 << 24) as f32 * 8.0 - 4.0
+        };
+        (0..40 * 30)
+            .map(|i| {
+                let p = [(i % 40) as f32 + 0.5, (i / 40) as f32 + 0.5];
+                let t = p[0] / 40.0;
+                let bend = (t * 3.0).min(1.0);
+                let c = [20.0 + 200.0 * t, 180.0 * bend, 240.0 - 90.0 * t * t];
+                Pt {
+                    p,
+                    c: c.map(|v| v + noise()),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn param_matches_geometry_definition() {
+        let linear = Geometry::Linear {
+            from: [3.0, -2.0],
+            to: [11.0, 4.0],
+        };
+        let radial = Geometry::Radial {
+            center: [5.0, 6.0],
+            axes: [[4.0, 1.0], [-0.5, 2.0]],
+        };
+        for p in [[0.0, 0.0], [7.5, 3.25], [-4.0, 12.0], [5.0, 6.0]] {
+            let d = [8.0f32, 6.0];
+            let want = ((p[0] - 3.0) * d[0] + (p[1] + 2.0) * d[1]) / 100.0;
+            assert!((linear.t(p) - want).abs() < 1e-6);
+            // Solve p - center = u * a + v * b by Cramer.
+            let q = [p[0] - 5.0, p[1] - 6.0];
+            let det = 4.0 * 2.0 - 1.0 * -0.5;
+            let (u, v) = ((q[0] * 2.0 + 0.5 * q[1]) / det, (4.0 * q[1] - q[0]) / det);
+            assert!((radial.t(p) - (u * u + v * v).sqrt()).abs() < 1e-5);
+        }
+        let flat = Geometry::Radial {
+            center: [1.0, 1.0],
+            axes: [[1.0, 1.0], [2.0, 2.0]],
+        };
+        assert_eq!(flat.t([9.0, 4.0]), 0.0);
+    }
+
+    #[test]
+    fn stop_error_matches_solved_colors() {
+        let pts = ramp_points();
+        let g = Geometry::Linear {
+            from: [0.0, 0.0],
+            to: [40.0, 0.0],
+        };
+        let binned = Spread::new(g, &pts)
+            .unwrap()
+            .binned(&pts, None, sum_cc(&pts, None));
+        for knots in [vec![0, BINS], vec![0, 21, BINS], vec![0, 9, 30, BINS]] {
+            let normal = binned.normal(&knots);
+            let x = normal.colors().unwrap();
+            let explained: f64 = (0..knots.len())
+                .map(|j| (0..3).map(|k| x[j][k] * normal.rhs[j][k]).sum::<f64>())
+                .sum();
+            let sse = binned.sse(&knots).unwrap();
+            assert!((sse - (binned.total_cc - explained)).abs() < 1e-9 * binned.total_cc);
+        }
+    }
+
+    #[test]
+    fn line_error_matches_binned_two_stops() {
+        let pts = ramp_points();
+        let cc = sum_cc(&pts, None);
+        let mut base = Moments::default();
+        for s in &pts {
+            base.add(s.c, 0.0, 1.0);
+        }
+        for g in [
+            Geometry::Linear {
+                from: [0.0, 0.0],
+                to: [40.0, 30.0],
+            },
+            Geometry::Radial {
+                center: [12.0, 9.0],
+                axes: [[20.0, 0.0], [0.0, 14.0]],
+            },
+        ] {
+            let spread = Spread::new(g, &pts).unwrap();
+            let line = spread.line_sse(&pts, base, cc).unwrap();
+            let binned = spread.binned(&pts, None, cc).sse(&[0, BINS]).unwrap();
+            assert!((line - binned).abs() < 1e-9 * cc);
+        }
+    }
+
+    #[test]
+    fn radials_reach_the_farthest_pixel() {
+        let pts = ramp_points();
+        let out = radials([14.0, 11.0], [30.0, 6.0, 12.0], &pts);
+        assert_eq!(out.len(), 2);
+        for g in out {
+            let far = pts.iter().map(|s| g.t(s.p)).fold(0f32, f32::max);
+            assert!((far - 1.0).abs() < 1e-4);
+        }
+        let Geometry::Radial { axes: [a, b], .. } =
+            *radials([14.0, 11.0], [0.0; 3], &pts).last().unwrap()
+        else {
+            panic!("radial");
+        };
+        assert!((a[0] - b[1]).abs() < 1e-4 && a[1] == 0.0 && b[0] == 0.0);
     }
 }
