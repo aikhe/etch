@@ -40,7 +40,13 @@ impl Segmentation {
     }
 }
 
-pub fn segment(r: &Raster, db: &Deblended, palette: &[[u8; 3]], p: &Params) -> Segmentation {
+pub fn segment(
+    r: &Raster,
+    source: &Raster,
+    db: &Deblended,
+    palette: &[[u8; 3]],
+    p: &Params,
+) -> Segmentation {
     let (w, h) = (r.width, r.height);
     let lc = to_luma_chroma(&db.rgb);
     let pal: Vec<LumaChroma> = palette.iter().map(|&c| LumaChroma::from_rgb8(c)).collect();
@@ -66,7 +72,7 @@ pub fn segment(r: &Raster, db: &Deblended, palette: &[[u8; 3]], p: &Params) -> S
     }
     let raw = to_luma_chroma(&r.rgb);
     for _ in 0..4 {
-        if !refine(&mut labels, &raw, &pal, w, h, p) {
+        if !refine(&mut labels, &raw, &source.rgb, &pal, w, h, p) {
             break;
         }
     }
@@ -89,12 +95,15 @@ enum Fate {
 ///   removes edge crusts and the false junctions they pin;
 /// - near-duplicate neighbors (`dup_contrast`) and low-energy specks and holes
 ///   (`area * contrast^2 < absorb_energy`) merge into their best neighbor, so grain inside a
-///   flat fill disappears while small high-contrast details survive.
+///   flat fill disappears while small high-contrast details survive;
+/// - a near-duplicate separated from its neighbor by a clean, crisp step in the unfiltered
+///   `src` pixels is intentional paint (a subtle cel shade, an eyebrow on hair) and stays.
 ///
 /// Returns whether any label changed.
 fn refine(
     labels: &mut [u16],
     raw: &[LumaChroma],
+    src: &[[u8; 3]],
     pal: &[LumaChroma],
     w: usize,
     h: usize,
@@ -111,6 +120,19 @@ fn refine(
         let (ra, rb) = (&regions[a as usize], &regions[b as usize]);
         (ra.area, std::cmp::Reverse(a)) > (rb.area, std::cmp::Reverse(b))
     };
+    // The bigger neighbor each region duplicates (nearest color within `dup_contrast`).
+    let dup: Vec<u32> = (0..regions.len() as u32)
+        .map(|r| {
+            adj[r as usize]
+                .iter()
+                .filter(|&&(n, _)| bigger(n, r))
+                .map(|&(n, _)| (n, color(r).dist(color(n))))
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .filter(|&(_, d)| d < p.dup_contrast)
+                .map_or(NONE, |(n, _)| n)
+        })
+        .collect();
+    let distinct = distinct_fills(&region, &regions, &dup, src, pal, w, h);
     let fates: Vec<Fate> = (0..regions.len() as u32)
         .map(|r| {
             let reg = &regions[r as usize];
@@ -149,13 +171,12 @@ fn refine(
                     return Fate::Split(a, b);
                 }
             }
-            // Near-duplicate paint joins the neighbor it duplicates.
-            let (nearest, nearest_d) = larger.iter().map(|&(n, _)| (n, own.dist(color(n)))).fold(
-                (larger[0].0, f32::INFINITY),
-                |a, b| if b.1 < a.1 { b } else { a },
-            );
-            if nearest_d < p.dup_contrast {
-                return Fate::Into(nearest);
+            // Near-duplicate paint joins the neighbor it duplicates, unless a crisp step between
+            // clean fills shows it is a deliberate subtle shade, which grain rules leave alone.
+            match dup[r as usize] {
+                NONE => {}
+                _ if distinct[r as usize] => return Fate::Keep,
+                n => return Fate::Into(n),
             }
             // Low-energy specks join the neighbor they border most for their color difference;
             // color dominates, so a faded ink tip rejoins its ink rather than the paper around it.
@@ -164,7 +185,7 @@ fn refine(
             let target = larger
                 .iter()
                 .max_by(|a, b| score(a).total_cmp(&score(b)))
-                .map_or(nearest, |&(n, _)| n);
+                .map_or(larger[0].0, |&(n, _)| n);
             let contrast = own.dist(color(target));
             if reg.area as f32 * contrast * contrast < p.absorb_energy {
                 Fate::Into(target)
@@ -210,6 +231,159 @@ fn refine(
         }
     });
     true
+}
+
+/// Edge evidence between a near-duplicate region and the neighbor it would merge into,
+/// measured on unfiltered pixels.
+#[derive(Clone, Copy, Default)]
+struct Step {
+    /// Shared cracks.
+    cracks: u32,
+    /// Summed color step across those cracks, in units of the palette gap.
+    step: f32,
+    /// Cracks whose step is 0.5..=1.5 palette gaps.
+    matched: u32,
+    /// Pixels whose four neighbors share their region.
+    interior: u32,
+    /// Sum and squared-norm sum of interior colors, offset by the region's palette color.
+    sum: [f32; 3],
+    sum_sq: f32,
+}
+
+impl Step {
+    fn merge(&mut self, o: &Step) {
+        self.cracks += o.cracks;
+        self.step += o.step;
+        self.matched += o.matched;
+        self.interior += o.interior;
+        self.sum = [0, 1, 2].map(|k| self.sum[k] + o.sum[k]);
+        self.sum_sq += o.sum_sq;
+    }
+}
+
+/// Which near-duplicate regions (`dup[r] != NONE`) are deliberate subtle fills rather than a
+/// split of one paint. Measured on unfiltered pixels, since the edge-preserving filters smear
+/// low-contrast steps. A deliberate fill
+/// - steps cleanly into its neighbor: across most shared cracks, and on average, the color
+///   change between the pixels one step out on either side matches the palette gap, where a
+///   split through a soft ramp or compression blotch changes far less and erratically;
+/// - is flat: it has a real interior whose spread is under a third of the gap.
+fn distinct_fills(
+    region: &[u32],
+    regions: &[Region],
+    dup: &[u32],
+    src: &[[u8; 3]],
+    pal: &[LumaChroma],
+    w: usize,
+    h: usize,
+) -> Vec<bool> {
+    let mut out = vec![false; regions.len()];
+    // Compact accumulator slot per candidate region.
+    let cands: Vec<u32> = (0..regions.len() as u32)
+        .filter(|&r| dup[r as usize] != NONE)
+        .collect();
+    if cands.is_empty() {
+        return out;
+    }
+    let mut slot = vec![NONE; regions.len()];
+    for (k, &r) in cands.iter().enumerate() {
+        slot[r as usize] = k as u32;
+    }
+    let color = |r: u32| pal[regions[r as usize].label as usize];
+    let diff = |a: LumaChroma, b: LumaChroma| [a.y - b.y, a.a - b.a, a.b - b.b];
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    // Only the pixels read are converted, and only rows touching a candidate are scanned.
+    let lc = |i: usize| LumaChroma::from_rgb8(src[i]);
+    let y0 = cands
+        .iter()
+        .map(|&r| regions[r as usize].bbox[1] as usize)
+        .min()
+        .unwrap_or(0);
+    let y1 = cands
+        .iter()
+        .map(|&r| regions[r as usize].bbox[3] as usize)
+        .max()
+        .unwrap_or(0);
+    let y0 = y0.saturating_sub(1);
+    const BAND: usize = 64;
+    let bands = par::map_range((y1 + 1 - y0).div_ceil(BAND), |band| {
+        let mut acc = vec![Step::default(); cands.len()];
+        for y in y0 + band * BAND..(y0 + (band + 1) * BAND).min(y1 + 1) {
+            for x in 0..w {
+                let i = y * w + x;
+                let a = region[i];
+                if a == NONE {
+                    continue;
+                }
+                let sa = slot[a as usize];
+                if sa != NONE
+                    && (1..w - 1).contains(&x)
+                    && (1..h - 1).contains(&y)
+                    && [i - 1, i + 1, i - w, i + w].iter().all(|&k| region[k] == a)
+                {
+                    let d = diff(lc(i), color(a));
+                    let e = &mut acc[sa as usize];
+                    e.interior += 1;
+                    e.sum = [e.sum[0] + d[0], e.sum[1] + d[1], e.sum[2] + d[2]];
+                    e.sum_sq += dot(d, d);
+                }
+                for (dx, dy) in [(1, 0), (0, 1)] {
+                    let (x1, y1) = (x + dx, y + dy);
+                    if x1 >= w || y1 >= h {
+                        continue;
+                    }
+                    let j = y1 * w + x1;
+                    let b = region[j];
+                    // Orient the crack from the duplicate `r` into its neighbor, reading the
+                    // pixels one step further out on each side so a one-pixel anti-alias ramp
+                    // still counts.
+                    let before = if x >= dx && y >= dy {
+                        i - dy * w - dx
+                    } else {
+                        i
+                    };
+                    let after = if x1 + dx < w && y1 + dy < h {
+                        j + dy * w + dx
+                    } else {
+                        j
+                    };
+                    let (r, inner, outer) = if b != NONE && dup[a as usize] == b {
+                        (a, before, after)
+                    } else if b != NONE && dup[b as usize] == a {
+                        (b, after, before)
+                    } else {
+                        continue;
+                    };
+                    let gap = diff(color(r), color(dup[r as usize]));
+                    let s = dot(diff(lc(inner), lc(outer)), gap) / dot(gap, gap).max(1e-12);
+                    let e = &mut acc[slot[r as usize] as usize];
+                    e.cracks += 1;
+                    e.step += s;
+                    e.matched += (0.5..=1.5).contains(&s) as u32;
+                }
+            }
+        }
+        acc
+    });
+    let mut acc = vec![Step::default(); cands.len()];
+    for band in &bands {
+        for (e, o) in acc.iter_mut().zip(band) {
+            e.merge(o);
+        }
+    }
+    for (&r, e) in cands.iter().zip(&acc) {
+        if e.cracks == 0 || e.interior * 4 < regions[r as usize].area {
+            continue;
+        }
+        let n = e.interior as f32;
+        let mean = e.sum.map(|v| v / n);
+        let spread = (e.sum_sq / n - dot(mean, mean)).max(0.0).sqrt();
+        let gap = color(r).dist(color(dup[r as usize]));
+        out[r as usize] = spread * 3.0 <= gap
+            && e.matched * 4 >= e.cracks * 3
+            && (0.6..=1.4).contains(&(e.step / e.cracks as f32));
+    }
+    out
 }
 
 /// Position `t` of `c` along the segment `a..b` (unclamped) and its distance off that segment.
@@ -616,7 +790,7 @@ mod tests {
 
     fn run(r: &Raster, pal: &[[u8; 3]], preset: Preset) -> Segmentation {
         let p = Params::resolve(preset, &Options::default());
-        segment(r, &deblend(r), pal, &p)
+        segment(r, r, &deblend(r), pal, &p)
     }
 
     #[test]
@@ -660,19 +834,78 @@ mod tests {
         colors: &[[u8; 3]],
         w: usize,
     ) -> Vec<u16> {
-        let h = labels.len() / w;
         let p = Params::resolve(Preset::Cel, &Options::default());
+        refined_with(labels, raw, colors, w, &p)
+    }
+
+    fn refined_with(
+        labels: &[u16],
+        raw: impl Fn(usize) -> [u8; 3],
+        colors: &[[u8; 3]],
+        w: usize,
+        p: &Params,
+    ) -> Vec<u16> {
+        let h = labels.len() / w;
         let rgb: Vec<[u8; 3]> = (0..labels.len()).map(raw).collect();
         let mut out = labels.to_vec();
         refine(
             &mut out,
             &to_luma_chroma(&rgb),
+            &rgb,
             &to_luma_chroma(colors),
             w,
             h,
-            &p,
+            p,
         );
         out
+    }
+
+    const HAIR: [u8; 3] = [0x42; 3];
+    const BROW: [u8; 3] = [0x37; 3];
+
+    #[test]
+    fn crisp_subtle_fill_survives_and_soft_or_noisy_duplicates_merge() {
+        // Hair with three near-duplicate patches, all within `dup_contrast`: a crisp flat brow,
+        // a soft radial blotch and a flat patch riddled with compression-like noise.
+        let (w, h) = (60, 24);
+        let blob = |x: usize, y: usize| (x as f32 - 30.0).hypot(y as f32 - 12.0);
+        let labels: Vec<u16> = (0..w * h)
+            .map(|i| match (i % w, i / w) {
+                (5..15, 9..15) | (45..55, 9..15) => 1,
+                (x, y) if blob(x, y) < 4.0 => 1,
+                _ => 0,
+            })
+            .collect();
+        let raw = |i: usize| match (i % w, i / w) {
+            (5..15, 9..15) => BROW,
+            (x @ 45..55, y @ 9..15) => [(55 + (x * 7 + y * 13) % 5 * 4 - 8) as u8; 3],
+            (x, y) => [(66.0 - 11.0 * (1.0 - blob(x, y) / 8.0).clamp(0.0, 1.0)).round() as u8; 3],
+        };
+        let out = refined(&labels, raw, &[HAIR, BROW], w);
+        let brow = |x0: usize, x1: usize| {
+            (0..w * h)
+                .filter(|&i| (x0..x1).contains(&(i % w)) && out[i] == 1)
+                .count()
+        };
+        assert_eq!(brow(5, 15), 60, "crisp brow kept");
+        assert_eq!(brow(20, 40), 0, "soft blotch merged");
+        assert_eq!(brow(45, 55), 0, "noisy patch merged");
+    }
+
+    #[test]
+    fn fixed_palette_keeps_near_duplicates_apart() {
+        // A large soft blotch: too much energy for grain absorption, so only the duplicate
+        // rule merges it, and a fixed palette turns that rule off.
+        let t = |i: usize| 1.0 - ((i % 48) as f32 - 24.0).hypot((i / 48) as f32 - 24.0) / 30.0;
+        let labels: Vec<u16> = (0..48 * 48).map(|i| (t(i) > 0.5) as u16).collect();
+        let raw = |i: usize| [(66.0 - 11.0 * t(i).max(0.0)).round() as u8; 3];
+        let kept = |p: &Params| refined_with(&labels, raw, &[HAIR, BROW], 48, p).contains(&1);
+        assert!(!kept(&Params::resolve(Preset::Cel, &Options::default())));
+        let fixed = Options {
+            colors: Some(crate::options::Colors::Fixed(vec![HAIR, BROW])),
+            ..Options::default()
+        };
+        assert!(kept(&Params::resolve(Preset::Cel, &fixed)));
     }
 
     #[test]
