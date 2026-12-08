@@ -20,7 +20,7 @@ Every boundary between two regions is found once on the pixel-corner lattice, sh
 | Primitives | `primitives.rs` | Closed chains within 0.45 px of a circle, axis-aligned ellipse, or (rounded) rectangle, found from polygon moments, snap to it and emit `<circle>`, `<ellipse>`, `<rect rx>` |
 | Strokes | `strokes.rs` | Line art only: exact Felzenszwalb–Huttenlocher distance transform, Zhang–Suen thinning, junction-split centerlines recentered on their cross-sections, width from the cross-section plus anti-aliased rim coverage, emitted as round-capped `stroke` paths in place of the region's fill |
 | Polish | `polish.rs` | `ultra` only, against the unfiltered source. Chain points move along their normals toward the edge given by the source's coverage integral. Moves are smoothed and tapered to pinned junctions and corners, then refit. A move is kept only when a local exact-coverage render of the two sides beats the old curve by more than the segments it adds. Three damped passes run in parallel across chains. Then the finished scene is rasterized with exact area coverage and composited in paint order, and every solid color and gradient stop is refit by least squares. A fixed `--colors` palette is never changed |
-| SVG | `svg.rs` | Nesting tree, paint order, gradient backdrop and `<linearGradient>`/`<radialGradient>` defs (gradient-filled paths are ungrouped, in paint order), seam tuck (consecutive hidden chains refit as one offset run of the drawn curve), primitives, ink strokes, `<g id="color-rrggbb">` grouping, `--trim`, compact relative path data computed from rounded absolutes so shared edges serialize identically |
+| SVG | `svg.rs` | Nesting tree, paint order, gradient backdrop and `<linearGradient>`/`<radialGradient>` defs (gradient-filled paths are ungrouped, in paint order), seam tuck (consecutive hidden chains refit as one offset run of the drawn curve), primitives, ink strokes, `<g id="color-rrggbb">` grouping, `--trim`, compact relative path data computed from rounded absolutes so shared edges serialize identically (see [Path data](#path-data)) |
 
 ### Layouts
 
@@ -38,6 +38,7 @@ cargo build --release -p etch-cli
 .\target\release\etch.exe -p cel -d ultra -o out.svg input.png
 .\target\release\etch.exe --layout cutouts --trim -o cutout.svg input.png
 .\target\release\etch.exe --width 512 --precision 1 -o web.svg input.webp
+.\target\release\etch.exe --minify -o small.svg input.png
 .\target\release\etch.exe -c "#111827,#3b82f6,#fff" -o palette.svg input.png
 .\target\release\etch.exe a.png b.png c.png -o out\     # traced in parallel
 ```
@@ -56,8 +57,21 @@ cargo build --release -p etch-cli
 | `--scale` | Multiply output SVG coordinates and viewBox by a positive factor |
 | `--width` | Scale output SVG proportionally to a target width in pixels (conflicts with `--scale`) |
 | `--precision` | Decimal places for SVG coordinates `0..=4` (default `2`) |
+| `--minify` | Compact markup: no newlines or group ids, `#rgb` colors where exact, no zero `x`/`y`, and a lone item carries its own fill instead of a group |
 | `--max-paths` | Region budget; small regions merge until it fits |
 | `-t, --timings` | Per-stage timings and stats on stderr |
+
+### Path data
+
+Every coordinate is rounded to `--precision` first, and commands are relative offsets between those rounded points, so output never drifts and shared edges always match. On top of that:
+
+- Axis-aligned lines use `h`/`v`, and repeated commands drop their letter.
+- A cubic whose first handle exactly mirrors the previous cubic's second handle uses `s`.
+- A closed subpath's final line back to its start is left to `z`.
+- A later subpath in the same path moves with a relative `m` when that is shorter, and its extra pairs are implicit `l`.
+- Numbers skip separators the grammar does not need: `-` always starts a number, and so does `.` after a number that already has one (`1.5.5` is `1.5 .5`).
+
+These change how the rounded geometry is written, never the geometry itself. `--minify` changes markup only, never path data.
 
 ### Gradients
 

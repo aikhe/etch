@@ -49,6 +49,97 @@ fn assert_well_formed(svg: &str) {
     }
 }
 
+/// Every `d` attribute in document order.
+fn path_data(svg: &str) -> Vec<&str> {
+    svg.split(" d=\"")
+        .skip(1)
+        .map(|d| &d[..d.find('"').unwrap()])
+        .collect()
+}
+
+/// An L-shaped block: straight axis-aligned edges that no primitive can snap to.
+fn ell() -> Image {
+    let img = RgbaImage::from_fn(64, 64, |x, y| {
+        let inside = (12..52).contains(&x) && (12..52).contains(&y) && (x < 28 || y >= 36);
+        if inside {
+            Rgba([51, 102, 204, 255])
+        } else {
+            Rgba([255, 255, 255, 255])
+        }
+    });
+    png_round_trip(&img)
+}
+
+#[test]
+fn axis_edges_use_h_and_v() {
+    let out = trace(
+        &ell(),
+        &Options {
+            preset: Preset::Cel,
+            ..Options::default()
+        },
+    );
+    assert_well_formed(&out.svg);
+    let d = path_data(&out.svg);
+    assert_eq!(d.len(), 1, "{}", out.svg);
+    assert!(d[0].contains('h') && d[0].contains('v'), "{}", d[0]);
+}
+
+#[test]
+fn minify_compacts_markup_but_not_geometry() {
+    let cases = [
+        (
+            badge(),
+            Preset::Icon,
+            r##"<rect width="160" height="120" fill="#fff"/>"##,
+        ),
+        (
+            ell(),
+            Preset::Cel,
+            r##"<rect width="64" height="64" fill="#fff"/>"##,
+        ),
+    ];
+    for (img, preset, backdrop) in cases {
+        let opts = |minify| Options {
+            preset,
+            minify,
+            ..Options::default()
+        };
+        let plain = trace(&img, &opts(false)).svg;
+        let mini = trace(&img, &opts(true)).svg;
+        assert_well_formed(&mini);
+        assert!(!mini.contains('\n') && !mini.contains("id="), "{mini}");
+        assert!(mini.contains(backdrop), "{mini}");
+        assert!(mini.len() < plain.len());
+        assert_eq!(path_data(&plain), path_data(&mini));
+        if preset == Preset::Cel {
+            // A lone item carries its own short fill instead of a group.
+            assert!(mini.contains(r##"<path fill="#36c" d="M"##), "{mini}");
+            assert!(!mini.contains("<g"), "{mini}");
+        }
+    }
+
+    // Several items of one color still share a group.
+    let img = RgbaImage::from_fn(64, 32, |x, y| {
+        if (8..24).contains(&y) && ((4..20).contains(&x) || (36..60).contains(&x)) {
+            Rgba([0, 0, 0, 255])
+        } else {
+            Rgba([255, 255, 255, 255])
+        }
+    });
+    let mini = trace(
+        &png_round_trip(&img),
+        &Options {
+            preset: Preset::Icon,
+            minify: true,
+            ..Options::default()
+        },
+    )
+    .svg;
+    assert!(mini.contains(r##"<g fill="#000"><rect "##), "{mini}");
+    assert_eq!(mini.matches("<rect ").count(), 3, "{mini}");
+}
+
 #[test]
 fn both_layouts_produce_valid_grouped_svg() {
     let img = badge();

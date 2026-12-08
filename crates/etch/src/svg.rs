@@ -6,7 +6,7 @@ use crate::color::hex;
 use crate::curves::{Curve, P, Seg, Shape, fit, offset_points, sharp_at};
 use crate::gradients::{Geometry, Gradient, rgb8};
 use crate::mesh::{Mesh, Ref};
-use crate::options::{Background, Layout, Seam, Sizing};
+use crate::options::{Background, Layout, Options, Seam, Sizing};
 use crate::par;
 use crate::primitives::Primitive;
 use crate::segment::{NONE, Segmentation};
@@ -711,7 +711,14 @@ impl Scene {
         }
     }
 
-    pub fn to_svg(&self, trim: bool, precision: u8, sizing: Sizing) -> String {
+    pub fn to_svg(&self, options: &Options) -> String {
+        let Options {
+            trim,
+            precision,
+            sizing,
+            minify,
+            ..
+        } = *options;
         let [svx, svy, svw, svh] = self.view_box(trim);
         let prec = precision.min(4);
         let out_scale = match sizing {
@@ -720,7 +727,7 @@ impl Scene {
             Sizing::Width(w) if w.is_finite() && w > 0.0 => w as f64 / svw as f64,
             _ => 1.0,
         };
-        let fmt = SvgFmt::new(self.scale as f64 * out_scale, prec);
+        let fmt = SvgFmt::new(self.scale as f64 * out_scale, prec, minify);
         let (vx, vy, vw, vh) = if matches!(sizing, Sizing::Source) || out_scale == 1.0 {
             (
                 svx.to_string(),
@@ -742,30 +749,41 @@ impl Scene {
                 fmt_fixed(q_box(h_val).max(1), prec),
             )
         };
+        let nl = fmt.newline();
         let mut out = String::with_capacity(4096);
         let _ = write!(
             out,
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{vw}" height="{vh}" viewBox="{vx} {vy} {vw} {vh}">"#
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{vw}" height="{vh}" viewBox="{vx} {vy} {vw} {vh}">{nl}"#
         );
-        out.push('\n');
         if !self.gradients.is_empty() {
-            out.push_str("<defs>\n");
+            out.push_str("<defs>");
+            out.push_str(nl);
             for (k, g) in self.gradients.iter().enumerate() {
                 write_gradient(&mut out, k, g, &fmt);
             }
-            out.push_str("</defs>\n");
+            out.push_str("</defs>");
+            out.push_str(nl);
         }
         if let Some(bg) = self.background {
-            let _ = writeln!(
+            out.push_str("<rect");
+            fmt.push_position(&mut out, "x", &vx);
+            fmt.push_position(&mut out, "y", &vy);
+            let _ = write!(
                 out,
-                r#"<rect x="{vx}" y="{vy}" width="{vw}" height="{vh}" fill="{}"/>"#,
-                paint_ref(bg)
+                r#" width="{vw}" height="{vh}" fill="{}"/>{nl}"#,
+                fmt.paint(bg)
             );
         }
         let mut seen = std::collections::HashMap::<[u8; 3], u32>::new();
         for layer in &self.layers {
-            let fill = paint_ref(layer.paint);
+            let fill = fmt.paint(layer.paint);
+            // Minified output hangs a lone item's fill on the item itself.
             let grouped = match layer.paint {
+                Paint::Solid(_) if minify && layer.items.len() == 1 => false,
+                Paint::Solid(_) if minify => {
+                    let _ = write!(out, r#"<g fill="{fill}">"#);
+                    true
+                }
                 Paint::Solid(color) => {
                     let h = hex(color);
                     let k = seen.entry(color).or_default();
@@ -780,7 +798,7 @@ impl Scene {
                 }
                 Paint::Gradient(_) => false,
             };
-            // Ungrouped gradient items carry their own fill.
+            // Ungrouped items carry their own fill.
             let own = if grouped {
                 String::new()
             } else {
@@ -808,16 +826,20 @@ impl Scene {
                     }
                 }
                 out.push_str("d=\"");
+                let mut pen = None;
                 for c in &item.subpaths {
-                    write_subpath(&mut out, c, item.stroke.is_none(), &fmt);
+                    pen = Some(write_subpath(&mut out, c, item.stroke.is_none(), &fmt, pen));
                 }
-                out.push_str("\"/>\n");
+                out.push_str("\"/>");
+                out.push_str(nl);
             }
             if grouped {
-                out.push_str("</g>\n");
+                out.push_str("</g>");
+                out.push_str(nl);
             }
         }
-        out.push_str("</svg>\n");
+        out.push_str("</svg>");
+        out.push_str(nl);
         out
     }
 }
@@ -828,15 +850,17 @@ struct SvgFmt {
     /// `10^precision` fixed-point multiplier.
     factor: f64,
     precision: u8,
+    minify: bool,
 }
 
 impl SvgFmt {
-    fn new(scale: f64, precision: u8) -> Self {
+    fn new(scale: f64, precision: u8, minify: bool) -> Self {
         let precision = precision.min(4);
         Self {
             scale,
             factor: 10u64.pow(precision as u32) as f64,
             precision,
+            minify,
         }
     }
 
@@ -854,6 +878,35 @@ impl SvgFmt {
 
     fn push(&self, out: &mut String, units: i64) {
         push_fixed(out, units, self.precision);
+    }
+
+    /// Separator between elements: nothing when minified.
+    fn newline(&self) -> &'static str {
+        if self.minify { "" } else { "\n" }
+    }
+
+    /// `#rrggbb`, or `#rgb` when minified and every channel is a doubled nibble.
+    fn color(&self, c: [u8; 3]) -> String {
+        if self.minify && c.iter().all(|v| v % 17 == 0) {
+            format!("#{:x}{:x}{:x}", c[0] / 17, c[1] / 17, c[2] / 17)
+        } else {
+            format!("#{}", hex(c))
+        }
+    }
+
+    /// SVG fill value for a paint.
+    fn paint(&self, p: Paint) -> String {
+        match p {
+            Paint::Solid(c) => self.color(c),
+            Paint::Gradient(g) => format!("url(#g{g})"),
+        }
+    }
+
+    /// Writes an `x`/`y` attribute; minified output omits its default of zero.
+    fn push_position(&self, out: &mut String, name: &str, value: &str) {
+        if !(self.minify && value == "0") {
+            let _ = write!(out, r#" {name}="{value}""#);
+        }
     }
 }
 
@@ -888,15 +941,16 @@ fn write_gradient(out: &mut String, k: usize, g: &Gradient, fmt: &SvgFmt) {
     for stop in &g.stops {
         let _ = write!(
             out,
-            r##"<stop offset="{}" stop-color="#{}"/>"##,
+            r#"<stop offset="{}" stop-color="{}"/>"#,
             fmt_frac(stop.offset),
-            hex(rgb8(stop.color))
+            fmt.color(rgb8(stop.color))
         );
     }
     out.push_str(match g.geometry {
-        Geometry::Linear { .. } => "</linearGradient>\n",
-        Geometry::Radial { .. } => "</radialGradient>\n",
+        Geometry::Linear { .. } => "</linearGradient>",
+        Geometry::Radial { .. } => "</radialGradient>",
     });
+    out.push_str(fmt.newline());
 }
 
 /// Writes a snapped shape as a native SVG element in output coordinates.
@@ -904,7 +958,7 @@ fn write_primitive(out: &mut String, prim: Primitive, fill: &str, fmt: &SvgFmt) 
     let n = |v: f32| fmt.num(v);
     match prim {
         Primitive::Ellipse { center, radius } if radius[0] == radius[1] => {
-            let _ = writeln!(
+            let _ = write!(
                 out,
                 r#"<circle cx="{}" cy="{}" r="{}"{fill}/>"#,
                 n(center[0]),
@@ -913,7 +967,7 @@ fn write_primitive(out: &mut String, prim: Primitive, fill: &str, fmt: &SvgFmt) 
             );
         }
         Primitive::Ellipse { center, radius } => {
-            let _ = writeln!(
+            let _ = write!(
                 out,
                 r#"<ellipse cx="{}" cy="{}" rx="{}" ry="{}"{fill}/>"#,
                 n(center[0]),
@@ -923,11 +977,12 @@ fn write_primitive(out: &mut String, prim: Primitive, fill: &str, fmt: &SvgFmt) 
             );
         }
         Primitive::Rect { min, max, r } => {
+            out.push_str("<rect");
+            fmt.push_position(out, "x", &n(min[0]));
+            fmt.push_position(out, "y", &n(min[1]));
             let _ = write!(
                 out,
-                r#"<rect x="{}" y="{}" width="{}" height="{}""#,
-                n(min[0]),
-                n(min[1]),
+                r#" width="{}" height="{}""#,
                 n(max[0] - min[0]),
                 n(max[1] - min[1])
             );
@@ -938,50 +993,112 @@ fn write_primitive(out: &mut String, prim: Primitive, fill: &str, fmt: &SvgFmt) 
                 }
             }
             out.push_str(fill);
-            out.push_str("/>\n");
+            out.push_str("/>");
         }
     }
+    out.push_str(fmt.newline());
 }
 
 /// Writes one subpath with relative commands computed on rounded absolute coordinates,
-/// so shared edges serialize identically and rounding never drifts.
-fn write_subpath(out: &mut String, c: &Curve, close: bool, fmt: &SvgFmt) {
-    let mut cur = fmt.point(c.start);
-    out.push('M');
-    fmt.push(out, cur[0]);
-    fmt.push(out, cur[1]);
-    let mut last_cmd = 'M';
-    for s in &c.segs {
+/// so shared edges serialize identically and rounding never drifts. `pen` is the point the
+/// previous subpath of the same path left off at; the point this one leaves off at is returned.
+///
+/// Axis-aligned lines use `h`/`v`, a cubic whose first handle mirrors the previous one uses
+/// `s`, a closing line is left to `z`, and a later subpath moves with a relative `m` (whose
+/// extra pairs are implicit `l`) when that is shorter.
+fn write_subpath(
+    out: &mut String,
+    c: &Curve,
+    close: bool,
+    fmt: &SvgFmt,
+    pen: Option<[i64; 2]>,
+) -> [i64; 2] {
+    let start = fmt.point(c.start);
+    let moveto = |cmd: char, p: [i64; 2]| {
+        let mut s = String::from(cmd);
+        fmt.push(&mut s, p[0]);
+        fmt.push(&mut s, p[1]);
+        s
+    };
+    let absolute = moveto('M', start);
+    let mut last_cmd = match pen.map(|p| moveto('m', [start[0] - p[0], start[1] - p[1]])) {
+        Some(relative) if relative.len() <= absolute.len() => {
+            out.push_str(&relative);
+            'l'
+        }
+        _ => {
+            out.push_str(&absolute);
+            'M'
+        }
+    };
+    let mut segs = &c.segs[..];
+    if close {
+        while let [rest @ .., Seg::Line(p)] = segs {
+            if fmt.point(*p) != start {
+                break;
+            }
+            segs = rest;
+        }
+    }
+    let mut command = |out: &mut String, cmd: char| {
+        if last_cmd != cmd {
+            out.push(cmd);
+            last_cmd = cmd;
+        }
+    };
+    let mut cur = start;
+    // Second handle of the previous segment, when it was a cubic.
+    let mut prev_handle: Option<[i64; 2]> = None;
+    for s in segs {
         match *s {
             Seg::Line(p) => {
                 let e = fmt.point(p);
-                if e == cur {
-                    continue;
+                let d = [e[0] - cur[0], e[1] - cur[1]];
+                match d {
+                    [0, 0] => continue,
+                    [dx, 0] => {
+                        command(out, 'h');
+                        fmt.push(out, dx);
+                    }
+                    [0, dy] => {
+                        command(out, 'v');
+                        fmt.push(out, dy);
+                    }
+                    [dx, dy] => {
+                        command(out, 'l');
+                        fmt.push(out, dx);
+                        fmt.push(out, dy);
+                    }
                 }
-                if last_cmd != 'l' {
-                    out.push('l');
-                    last_cmd = 'l';
-                }
-                fmt.push(out, e[0] - cur[0]);
-                fmt.push(out, e[1] - cur[1]);
+                prev_handle = None;
                 cur = e;
             }
             Seg::Cubic(a, b, p) => {
                 let (a, b, e) = (fmt.point(a), fmt.point(b), fmt.point(p));
-                if last_cmd != 'c' {
-                    out.push('c');
-                    last_cmd = 'c';
-                }
-                for v in [a, b, e] {
+                // `s` takes its first handle as this reflection, or the current point when the
+                // previous segment is not a cubic.
+                let mirrored = prev_handle.map_or(cur, |h| [2 * cur[0] - h[0], 2 * cur[1] - h[1]]);
+                let points: &[[i64; 2]] = if a == mirrored {
+                    command(out, 's');
+                    &[b, e]
+                } else {
+                    command(out, 'c');
+                    &[a, b, e]
+                };
+                for v in points {
                     fmt.push(out, v[0] - cur[0]);
                     fmt.push(out, v[1] - cur[1]);
                 }
+                prev_handle = Some(b);
                 cur = e;
             }
         }
     }
     if close {
         out.push('z');
+        start
+    } else {
+        cur
     }
 }
 
@@ -1020,14 +1137,6 @@ fn cubic_extrema(b: [P; 4]) -> Vec<P> {
     out
 }
 
-/// SVG fill value for a paint.
-fn paint_ref(p: Paint) -> String {
-    match p {
-        Paint::Solid(c) => format!("#{}", hex(c)),
-        Paint::Gradient(g) => format!("url(#g{g})"),
-    }
-}
-
 /// Formats a unit-scale value with four decimals: `0.3125 -> .3125`, `1.0 -> 1`.
 fn fmt_frac(v: f32) -> String {
     fmt_fixed((v as f64 * 10_000.0).round() as i64, 4)
@@ -1058,9 +1167,19 @@ pub fn fmt_fixed(v: i64, precision: u8) -> String {
     s
 }
 
+/// Appends a number to path data, with a space only where it would otherwise merge into the
+/// number before it. A sign always starts a new number, and so does a `.` after a number that
+/// already has one: `1.5.5` reads as `1.5 .5`.
 fn push_fixed(out: &mut String, units: i64, precision: u8) {
     let s = fmt_fixed(units, precision);
-    if !s.starts_with('-') && out.ends_with(|c: char| c.is_ascii_digit() || c == '.') {
+    let head = out.trim_end_matches(|c: char| c.is_ascii_digit());
+    let separate = head.len() < out.len()
+        && match s.as_bytes()[0] {
+            b'-' => false,
+            b'.' => !head.ends_with('.'),
+            _ => true,
+        };
+    if separate {
         out.push(' ');
     }
     out.push_str(&s);
@@ -1080,10 +1199,11 @@ mod tests {
         assert_eq!(fmt_fixed(-5, 2), "-.05");
         assert_eq!(fmt_fixed(-150, 2), "-1.5");
         let mut s = String::from("M");
-        for v in [100, 50, -20, 1] {
+        for v in [100, 50, -20, 1, 150, 50, 7, 30] {
             push_fixed(&mut s, v, 2);
         }
-        assert_eq!(s, "M1 .5-.2 .01");
+        // `.` only separates after a number that already has a decimal point.
+        assert_eq!(s, "M1 .5-.2.01 1.5.5.07.3");
     }
 
     #[test]
@@ -1100,5 +1220,308 @@ mod tests {
         assert_eq!(fmt_fixed(1, 4), ".0001");
         assert_eq!(fmt_fixed(1250, 4), ".125");
         assert_eq!(fmt_fixed(10_000, 4), "1");
+    }
+
+    fn curve(start: P, segs: &[Seg]) -> Curve {
+        Curve {
+            start,
+            segs: segs.to_vec(),
+        }
+    }
+
+    /// Path data for `curves` as one `d` attribute: fills when `close`, else strokes.
+    fn path_data(curves: &[Curve], close: bool, precision: u8) -> String {
+        let fmt = SvgFmt::new(1.0, precision, false);
+        let mut out = String::new();
+        let mut pen = None;
+        for c in curves {
+            pen = Some(write_subpath(&mut out, c, close, &fmt, pen));
+        }
+        out
+    }
+
+    #[test]
+    fn axis_lines_use_h_and_v_and_z_closes() {
+        let square = curve(
+            [0.0, 0.0],
+            &[
+                Seg::Line([10.0, 0.0]),
+                Seg::Line([20.0, 0.0]),
+                Seg::Line([20.0, 5.0]),
+                Seg::Line([0.0, 5.0]),
+                Seg::Line([0.0, 0.0]),
+            ],
+        );
+        assert_eq!(
+            path_data(std::slice::from_ref(&square), true, 2),
+            "M0 0h10 10v5h-20z"
+        );
+        // Open strokes have no `z`, so the last line stays.
+        assert_eq!(path_data(&[square], false, 2), "M0 0h10 10v5h-20v-5");
+        let slanted = curve(
+            [0.0, 0.0],
+            &[
+                Seg::Line([3.0, 4.0]),
+                Seg::Line([3.0, 8.0]),
+                Seg::Line([0.0, 0.0]),
+            ],
+        );
+        assert_eq!(path_data(&[slanted], true, 2), "M0 0l3 4v4z");
+    }
+
+    #[test]
+    fn only_lines_landing_on_the_start_are_left_to_z() {
+        let c = curve(
+            [0.0, 0.0],
+            &[
+                Seg::Cubic([1.0, 0.0], [2.0, 1.0], [2.0, 2.0]),
+                Seg::Line([0.5, 2.0]),
+            ],
+        );
+        assert_eq!(path_data(&[c], true, 2), "M0 0c1 0 2 1 2 2h-1.5z");
+        // A closing line that rounds onto the start is dropped too.
+        let c = curve(
+            [0.0, 0.0],
+            &[
+                Seg::Line([4.0, 0.0]),
+                Seg::Line([0.0, 3.0]),
+                Seg::Line([0.001, 0.002]),
+            ],
+        );
+        assert_eq!(path_data(&[c], true, 2), "M0 0h4l-4 3z");
+    }
+
+    #[test]
+    fn mirrored_handles_use_s() {
+        let c = curve(
+            [0.0, 0.0],
+            &[
+                Seg::Cubic([1.0, 0.0], [2.0, 1.0], [3.0, 1.0]),
+                Seg::Cubic([4.0, 1.0], [5.0, 2.0], [6.0, 2.0]),
+                Seg::Cubic([7.0, 2.0], [8.0, 4.0], [9.0, 4.0]),
+                Seg::Cubic([9.5, 4.0], [10.0, 5.0], [11.0, 5.0]),
+            ],
+        );
+        assert_eq!(
+            path_data(&[c], false, 2),
+            "M0 0c1 0 2 1 3 1s2 1 3 1 2 2 3 2c.5 0 1 1 2 1"
+        );
+        // Without a previous cubic, `s` mirrors nothing: its first handle is the current point.
+        let c = curve(
+            [0.0, 0.0],
+            &[
+                Seg::Line([1.0, 1.0]),
+                Seg::Cubic([1.0, 1.0], [2.0, 3.0], [4.0, 3.0]),
+            ],
+        );
+        assert_eq!(path_data(&[c], false, 2), "M0 0l1 1s1 2 3 2");
+    }
+
+    #[test]
+    fn later_subpaths_move_relatively_when_shorter() {
+        let outer = curve(
+            [100.0, 200.0],
+            &[
+                Seg::Line([300.0, 200.0]),
+                Seg::Line([300.0, 400.0]),
+                Seg::Line([100.0, 200.0]),
+            ],
+        );
+        let hole = curve(
+            [110.5, 210.0],
+            &[Seg::Line([120.0, 220.0]), Seg::Line([110.5, 220.0])],
+        );
+        // After `z` the pen is back at the outer start; `m`'s extra pairs are implicit `l`.
+        assert_eq!(
+            path_data(&[outer.clone(), hole.clone()], true, 2),
+            "M100 200h200v200zm10.5 10 9.5 10h-9.5z"
+        );
+        // A far subpath keeps the shorter absolute move.
+        let far = curve([0.0, 0.0], &[Seg::Line([1.0, 1.0])]);
+        assert_eq!(
+            path_data(&[hole, far], false, 2),
+            "M110.5 210l9.5 10h-9.5M0 0l1 1"
+        );
+    }
+
+    /// One absolute fixed-point command: `M` start, `L` end, `C` handles and end, or `z`.
+    type Cmd = (char, Vec<[i64; 2]>);
+
+    /// Reads path data back per the SVG grammar: numbers end where a second `.` or a sign
+    /// starts the next, commands repeat implicitly, `m`'s extra pairs are `l`, `s` mirrors the
+    /// previous cubic's second handle (or takes the current point), and `z` returns to the start.
+    fn parse(d: &str, precision: u8) -> Vec<Cmd> {
+        let b = d.as_bytes();
+        let scale = 10f64.powi(precision as i32);
+        let mut i = 0;
+        let num = |i: &mut usize| {
+            while b[*i] == b' ' {
+                *i += 1;
+            }
+            let begin = *i;
+            *i += usize::from(b[*i] == b'-');
+            let mut dot = false;
+            while *i < b.len() && (b[*i].is_ascii_digit() || (b[*i] == b'.' && !dot)) {
+                dot |= b[*i] == b'.';
+                *i += 1;
+            }
+            (d[begin..*i].parse::<f64>().unwrap() * scale).round() as i64
+        };
+        let pair = |i: &mut usize, from: [i64; 2]| [from[0] + num(i), from[1] + num(i)];
+        let (mut cmd, mut cur, mut start) = (b' ', [0i64; 2], [0i64; 2]);
+        let mut handle: Option<[i64; 2]> = None;
+        let mut out = Vec::new();
+        while i < b.len() {
+            if b[i].is_ascii_alphabetic() {
+                cmd = b[i];
+                i += 1;
+            }
+            let next = match cmd {
+                b'M' => ('M', vec![pair(&mut i, [0, 0])]),
+                b'm' => ('M', vec![pair(&mut i, cur)]),
+                b'l' => ('L', vec![pair(&mut i, cur)]),
+                b'h' => ('L', vec![[cur[0] + num(&mut i), cur[1]]]),
+                b'v' => ('L', vec![[cur[0], cur[1] + num(&mut i)]]),
+                b'c' => (
+                    'C',
+                    vec![pair(&mut i, cur), pair(&mut i, cur), pair(&mut i, cur)],
+                ),
+                b's' => {
+                    let a = handle.map_or(cur, |h| [2 * cur[0] - h[0], 2 * cur[1] - h[1]]);
+                    ('C', vec![a, pair(&mut i, cur), pair(&mut i, cur)])
+                }
+                b'z' => ('z', vec![]),
+                // `M` implies an absolute `L`, which relative output must never rely on.
+                other => panic!("unexpected command {}", other as char),
+            };
+            match next.0 {
+                'M' => {
+                    start = next.1[0];
+                    cmd = if cmd == b'm' { b'l' } else { b'L' };
+                }
+                'z' => cur = start,
+                _ => {}
+            }
+            cur = next.1.last().copied().unwrap_or(cur);
+            handle = (next.0 == 'C').then(|| next.1[1]);
+            out.push(next);
+        }
+        out
+    }
+
+    /// The fixed-point geometry `write_subpath` must reproduce, minus zero-length lines and
+    /// closing lines that `z` draws.
+    fn expected(curves: &[Curve], close: bool, precision: u8) -> Vec<Cmd> {
+        let fmt = SvgFmt::new(1.0, precision, false);
+        let mut out = Vec::new();
+        for c in curves {
+            let start = fmt.point(c.start);
+            out.push(('M', vec![start]));
+            let mut cur = start;
+            let mut body = Vec::new();
+            for s in &c.segs {
+                match *s {
+                    Seg::Line(p) if fmt.point(p) == cur => {}
+                    Seg::Line(p) => body.push(('L', vec![fmt.point(p)])),
+                    Seg::Cubic(a, b, p) => {
+                        body.push(('C', vec![fmt.point(a), fmt.point(b), fmt.point(p)]))
+                    }
+                }
+                cur = body.last().map_or(cur, |s: &Cmd| *s.1.last().unwrap());
+            }
+            while close && body.last().is_some_and(|s| s.0 == 'L' && s.1[0] == start) {
+                body.pop();
+            }
+            out.extend(body);
+            if close {
+                out.push(('z', vec![]));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn path_data_round_trips_through_the_svg_grammar() {
+        // Fractions, negatives, and repeated values exercise every separator and shorthand.
+        let wiggle = |k: usize| {
+            let t = k as f32;
+            [
+                (t * 1.37).sin() * 3.0 + t * 0.5,
+                (t * 0.71).cos() * 2.5 - t * 0.25,
+            ]
+        };
+        let mut segs = Vec::new();
+        for k in 1..40 {
+            let p = wiggle(k);
+            segs.push(match k % 5 {
+                0 => Seg::Line([p[0], wiggle(k - 1)[1]]),
+                1 => Seg::Line([wiggle(k - 1)[0], p[1]]),
+                2 => Seg::Line(p),
+                _ => {
+                    let prev = wiggle(k - 1);
+                    let h = match segs.last() {
+                        Some(&Seg::Cubic(_, b, e)) => [2.0 * e[0] - b[0], 2.0 * e[1] - b[1]],
+                        _ => [prev[0] + 0.5, prev[1] - 0.05],
+                    };
+                    Seg::Cubic(h, [p[0] - 0.3, p[1] + 0.07], p)
+                }
+            });
+        }
+        segs.push(Seg::Line(wiggle(0)));
+        let main = curve(wiggle(0), &segs);
+        let inner = curve(
+            [1.25, -0.5],
+            &[
+                Seg::Line([1.25, 0.75]),
+                Seg::Line([-0.05, 0.75]),
+                Seg::Line([1.25, -0.5]),
+            ],
+        );
+        let curves = [main.clone(), inner, main];
+        for precision in 0..=4 {
+            for close in [true, false] {
+                let d = path_data(&curves, close, precision);
+                assert_eq!(
+                    parse(&d, precision),
+                    expected(&curves, close, precision),
+                    "{d}"
+                );
+                if precision == 2 {
+                    for shorthand in ['h', 'v', 's', 'm'] {
+                        assert!(d.contains(shorthand), "{shorthand} missing from {d}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn minified_colors_and_positions() {
+        let plain = SvgFmt::new(1.0, 2, false);
+        let mini = SvgFmt::new(1.0, 2, true);
+        assert_eq!(plain.color([0xff, 0xff, 0xff]), "#ffffff");
+        assert_eq!(mini.color([0xff, 0xff, 0xff]), "#fff");
+        assert_eq!(mini.color([0x33, 0x66, 0xcc]), "#36c");
+        assert_eq!(mini.color([0x00, 0x11, 0x22]), "#012");
+        assert_eq!(mini.color([0x30, 0x66, 0xcc]), "#3066cc");
+        let rect = Primitive::Rect {
+            min: [0.0, 0.0],
+            max: [4.0, 2.5],
+            r: 0.0,
+        };
+        let mut out = String::new();
+        write_primitive(&mut out, rect, "", &plain);
+        assert_eq!(out, "<rect x=\"0\" y=\"0\" width=\"4\" height=\"2.5\"/>\n");
+        out.clear();
+        write_primitive(&mut out, rect, "", &mini);
+        assert_eq!(out, "<rect width=\"4\" height=\"2.5\"/>");
+        out.clear();
+        let moved = Primitive::Rect {
+            min: [0.0, 1.0],
+            max: [4.0, 2.5],
+            r: 0.0,
+        };
+        write_primitive(&mut out, moved, "", &mini);
+        assert_eq!(out, "<rect y=\"1\" width=\"4\" height=\"1.5\"/>");
     }
 }
