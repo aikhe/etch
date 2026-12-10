@@ -94,6 +94,44 @@ impl Shaping {
     }
 }
 
+/// Side paint contrast (sRGB distance) under which a long gradient seam gets stronger fairing
+/// and a looser cubic tolerance: below this threshold, boundaries are near-invisible iso-contours
+/// of a smooth ramp that neither subpixel placement nor nudging will move, so fitting their raw
+/// staircase tightly only wastes cubics on jagged wobble. Short chains and real edges stay untouched.
+const SOFT_SEAM_CONTRAST: f32 = 12.0;
+const SOFT_SEAM_MIN_LEN: usize = 40;
+const SOFT_SEAM_SAMPLES: usize = 16;
+
+/// Paint contrast (maximum sRGB distance across samples along `lattice`) between two sides.
+fn chain_contrast(lattice: &[P], sides: &impl Fn(P) -> ([f32; 3], [f32; 3])) -> f32 {
+    let n = lattice.len();
+    if n == 0 {
+        return f32::INFINITY;
+    }
+    let step = n.div_ceil(SOFT_SEAM_SAMPLES).max(1);
+    let mut best = 0f32;
+    for p in lattice.iter().step_by(step) {
+        let (ca, cb) = sides(*p);
+        let d2 = (cb[0] - ca[0]).powi(2) + (cb[1] - ca[1]).powi(2) + (cb[2] - ca[2]).powi(2);
+        best = best.max(d2);
+    }
+    best.sqrt()
+}
+
+/// Scales fairing and fit tolerance for a low-contrast gradient seam; real edges stay untouched.
+fn seam_shaping(s: Shaping, contrast: f32) -> Shaping {
+    if contrast >= SOFT_SEAM_CONTRAST {
+        return s;
+    }
+    let soft = ((SOFT_SEAM_CONTRAST - contrast) / SOFT_SEAM_CONTRAST).clamp(0.0, 1.0);
+    Shaping {
+        sigma: s.sigma * (1.0 + 1.0 * soft),
+        fit_tol: s.fit_tol * (1.0 + 1.0 * soft),
+        // Avoid pinning noisy staircase kinks as hard corners on near-invisible iso-contours.
+        corner_cos: if soft > 0.5 { -1.0 } else { s.corner_cos },
+    }
+}
+
 pub fn shape_all(
     mesh: &Mesh,
     seg: &Segmentation,
@@ -116,19 +154,26 @@ pub fn shape_all(
             .iter()
             .map(|p| [p[0] as f32, p[1] as f32])
             .collect();
-        let target = if c.left != NONE && c.right != NONE {
-            subpixel(c, &lattice, seg, raster, &|p| {
-                (paint(c.left, p), paint(c.right, p))
-            })
+        let (target, chain_s) = if c.left != NONE && c.right != NONE {
+            let sides = |p: P| (paint(c.left, p), paint(c.right, p));
+            let target = subpixel(c, &lattice, seg, raster, &sides);
+            let chain_s = if lattice.len() >= SOFT_SEAM_MIN_LEN
+                && (fills[c.left as usize].is_some() || fills[c.right as usize].is_some())
+            {
+                seam_shaping(s, chain_contrast(&lattice, &sides))
+            } else {
+                s
+            };
+            (target, chain_s)
         } else {
-            lattice
+            (lattice, s)
         };
         if c.closed
             && let Some(prim) = primitives::detect(&target)
         {
             return snapped(prim, signed_area2(&target) > 0.0);
         }
-        shape_polyline(target, c.closed, s)
+        shape_polyline(target, c.closed, chain_s)
     })
 }
 
@@ -1176,5 +1221,38 @@ mod tests {
         assert_eq!(tapered.last(), shape.points.last());
         // Interior far from both ends still gets the full 0.5 px offset.
         assert!((tapered[10][1] - 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn low_contrast_gradient_seam_smooths_jagged_staircase() {
+        // A wobbly iso-contour meander: high-contrast edges keep tight shaping and corner pins,
+        // while a near-invisible gradient seam smooths into fewer segments without pinning kinks.
+        let pts: Vec<P> = (0..=120)
+            .map(|i| {
+                let x = i as f32;
+                let wobble = if i % 16 < 8 { 3.5 } else { -3.5 };
+                [x, 20.0 + 0.05 * x + wobble]
+            })
+            .collect();
+        let base = Shaping {
+            sigma: 1.5,
+            fit_tol: 0.36,
+            corner_cos: 0.25,
+        };
+        assert_eq!(seam_shaping(base, 40.0).fit_tol, base.fit_tol);
+        assert_eq!(seam_shaping(base, 40.0).sigma, base.sigma);
+        let crisp = shape_polyline(pts.clone(), false, seam_shaping(base, 40.0));
+        let soft = shape_polyline(pts, false, seam_shaping(base, 3.0));
+        assert!(
+            soft.curve.segs.len() < crisp.curve.segs.len(),
+            "soft {} vs crisp {}",
+            soft.curve.segs.len(),
+            crisp.curve.segs.len()
+        );
+        assert_eq!(
+            soft.fixed,
+            vec![0, 120],
+            "only endpoints pinned on soft seam"
+        );
     }
 }
