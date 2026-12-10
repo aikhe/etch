@@ -44,6 +44,12 @@ const MIN_CONTRAST: f32 = 30.0;
 const FLAT_TOL: f32 = 0.05;
 /// Entries kept per pixel while compositing; the weakest drops when a fifth arrives.
 const MAX_LAYERS: usize = 4;
+/// Weight (in pixels) of one soft-seam continuity sample in `recolor`.
+const SEAM_WEIGHT: f64 = 1.5;
+/// Maximum source color difference (sRGB²) across a 1–2 px seam to count as smooth (not crisp).
+const SEAM_SRC_MAX_SQ: f64 = 10.0 * 10.0;
+/// Maximum existing paint difference (sRGB²) at a seam midpoint to tie two paints together.
+const SEAM_PAINT_MAX_SQ: f64 = 20.0 * 20.0;
 
 /// Signed-area coverage accumulator over the pixel window `[x0, x0 + w) × [y0, y0 + h)`.
 /// Every directed edge adds the area it bounds to the right, so a closed outline leaves its
@@ -674,6 +680,22 @@ impl Slots {
             .expect("collected solid")
     }
 
+    fn paint_tag(&self, paint: Paint) -> u32 {
+        match paint {
+            Paint::Solid(c) => self.solid(c) as u32,
+            Paint::Gradient(k) => (self.solids.len() + k) as u32,
+        }
+    }
+
+    fn paint_of(&self, tag: u32) -> Paint {
+        let i = tag as usize;
+        if i < self.solids.len() {
+            Paint::Solid(self.solids[i])
+        } else {
+            Paint::Gradient(i - self.solids.len())
+        }
+    }
+
     /// Slots and weights of a paint at a pixel center.
     fn basis(&self, scene: &Scene, paint: Paint, p: P) -> [(usize, f32); 2] {
         match paint {
@@ -712,6 +734,35 @@ impl Sparse {
         match row.binary_search_by_key(&(j as u32), |e| e.0) {
             Ok(k) => row[k].1 += v,
             Err(k) => row.insert(k, (j as u32, v)),
+        }
+    }
+
+    fn merge(&mut self, other: &Sparse) {
+        for (i, row) in other.0.iter().enumerate() {
+            for &(j, v) in row {
+                self.add(i, j as usize, v);
+            }
+        }
+    }
+
+    /// Adds `weight * (Σ a_i x_i - Σ b_j x_j)²` to the normal matrix.
+    fn add_diff(&mut self, a: [(usize, f32); 2], b: [(usize, f32); 2], weight: f64) {
+        let terms = [
+            (a[0].0, a[0].1 as f64),
+            (a[1].0, a[1].1 as f64),
+            (b[0].0, -(b[0].1 as f64)),
+            (b[1].0, -(b[1].1 as f64)),
+        ];
+        for &(i, wi) in &terms {
+            if i == usize::MAX || wi == 0.0 {
+                continue;
+            }
+            for &(j, wj) in &terms {
+                if j == usize::MAX || wj == 0.0 {
+                    continue;
+                }
+                self.add(i, j, weight * wi * wj);
+            }
         }
     }
 
@@ -889,7 +940,7 @@ pub fn recolor(scene: &mut Scene, source: &Raster) {
         .collect();
     let h = source.height;
     let band = (h.div_ceil(32)).max(16);
-    let parts: Vec<Normal> = par::map_range(h.div_ceil(band), |k| {
+    let parts: Vec<(Normal, Sparse)> = par::map_range(h.div_ceil(band), |k| {
         normal_band(
             scene,
             &slots,
@@ -900,8 +951,10 @@ pub fn recolor(scene: &mut Scene, source: &Raster) {
         )
     });
     let mut normal = Normal::new(slots.count);
-    for part in &parts {
+    let mut seam = Sparse(vec![Vec::new(); slots.count]);
+    for (part, s) in &parts {
         normal.merge(part);
+        seam.merge(s);
     }
     // Current colors, then the ridge-regularized solve pulled toward them.
     let mut old = vec![[0f64; 3]; slots.count];
@@ -913,12 +966,16 @@ pub fn recolor(scene: &mut Scene, source: &Raster) {
             old[slots.base[k] + j] = s.color.map(f64::from);
         }
     }
+    let old_data_sse = normal.sse(&old);
+    normal.a.merge(&seam);
     let new: Vec<[f64; 3]> = normal
         .solve(&old)
         .iter()
         .map(|c| c.map(|v| v.round().clamp(0.0, 255.0)))
         .collect();
-    if normal.sse(&new) >= normal.sse(&old) {
+    let seam_quad = |x: &[[f64; 3]]| -> f64 { dot(x, &seam.mul(x, 0.0)).iter().sum() };
+    let new_data_sse = normal.sse(&new) - seam_quad(&new);
+    if new_data_sse >= old_data_sse {
         return;
     }
     let solid = |c: [u8; 3]| new[slots.solid(c)].map(|v| v as u8);
@@ -943,7 +1000,8 @@ pub fn recolor(scene: &mut Scene, source: &Raster) {
     }
 }
 
-/// Composites rows `y0..y1` in paint order and accumulates their normal equations.
+/// Composites rows `y0..y1` in paint order and accumulates their normal equations and soft-seam
+/// continuity terms.
 fn normal_band(
     scene: &Scene,
     slots: &Slots,
@@ -951,13 +1009,19 @@ fn normal_band(
     source: &Raster,
     y0: usize,
     y1: usize,
-) -> Normal {
+) -> (Normal, Sparse) {
     let w = source.width;
     let rows = y1 - y0;
     let mut ids = vec![[usize::MAX; MAX_LAYERS]; w * rows];
     let mut wts = vec![[0f32; MAX_LAYERS]; w * rows];
+    let track_seams = !scene.gradients.is_empty();
+    let mut owner = if track_seams {
+        vec![u32::MAX; w * rows]
+    } else {
+        Vec::new()
+    };
     let center = |x: usize, y: usize| [x as f32 + 0.5, y as f32 + 0.5];
-    let mut paint = |k: usize, cov: f32, basis: [(usize, f32); 2]| {
+    let mut paint = |k: usize, cov: f32, tag: u32, basis: [(usize, f32); 2]| {
         let (id, wt) = (&mut ids[k], &mut wts[k]);
         if cov >= 1.0 {
             *id = [usize::MAX; MAX_LAYERS];
@@ -966,6 +1030,9 @@ fn normal_band(
             for v in wt.iter_mut() {
                 *v *= 1.0 - cov;
             }
+        }
+        if track_seams {
+            owner[k] = if cov >= 0.99 { tag } else { u32::MAX };
         }
         for (s, f) in basis {
             if s == usize::MAX || f <= 0.0 {
@@ -989,9 +1056,15 @@ fn normal_band(
         }
     };
     if let Some(bg) = scene.background {
+        let tag = slots.paint_tag(bg);
         for y in 0..rows {
             for x in 0..w {
-                paint(y * w + x, 1.0, slots.basis(scene, bg, center(x, y0 + y)));
+                paint(
+                    y * w + x,
+                    1.0,
+                    tag,
+                    slots.basis(scene, bg, center(x, y0 + y)),
+                );
             }
         }
     }
@@ -1010,6 +1083,7 @@ fn normal_band(
             cov.line(a, b);
         }
         let cov = cov.finish(f.evenodd);
+        let tag = slots.paint_tag(f.paint);
         for y in 0..ch {
             for x in 0..cw {
                 let c = cov[y * cw + x];
@@ -1018,6 +1092,7 @@ fn normal_band(
                     paint(
                         (py - y0) * w + px,
                         c.min(1.0),
+                        tag,
                         slots.basis(scene, f.paint, center(px, py)),
                     );
                 }
@@ -1038,7 +1113,89 @@ fn normal_band(
             out.observe(ids[k], wts[k], s);
         }
     }
-    out
+    let mut seam = Sparse(vec![Vec::new(); slots.count]);
+    if track_seams {
+        let n_solids = slots.solids.len() as u32;
+        let eval = |p: Paint, pt: P| -> [f64; 3] {
+            match p {
+                Paint::Solid(c) => c.map(f64::from),
+                Paint::Gradient(g) => scene.gradients[g].color_at(pt).map(f64::from),
+            }
+        };
+        let sq = |a: [f64; 3], b: [f64; 3]| -> f64 {
+            (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)
+        };
+        let mut try_seam = |t1: u32, t2: u32, i1: usize, i2: usize, mid: P| {
+            if t1 == u32::MAX || t2 == u32::MAX || t1 == t2 || (t1 < n_solids && t2 < n_solids) {
+                return;
+            }
+            if !source.opaque[i1] || !source.opaque[i2] {
+                return;
+            }
+            let s1 = source.rgb[i1].map(f64::from);
+            let s2 = source.rgb[i2].map(f64::from);
+            if sq(s1, s2) > SEAM_SRC_MAX_SQ {
+                return;
+            }
+            let (p1, p2) = (slots.paint_of(t1), slots.paint_of(t2));
+            if sq(eval(p1, mid), eval(p2, mid)) > SEAM_PAINT_MAX_SQ {
+                return;
+            }
+            seam.add_diff(
+                slots.basis(scene, p1, mid),
+                slots.basis(scene, p2, mid),
+                SEAM_WEIGHT,
+            );
+        };
+        for y in 0..rows {
+            let gy = y0 + y;
+            for x in 0..w {
+                let k = y * w + x;
+                let t = owner[k];
+                if t != u32::MAX {
+                    if x + 1 < w && owner[k + 1] != u32::MAX {
+                        try_seam(
+                            t,
+                            owner[k + 1],
+                            gy * w + x,
+                            gy * w + x + 1,
+                            [x as f32 + 1.0, gy as f32 + 0.5],
+                        );
+                    }
+                    if y + 1 < rows && owner[k + w] != u32::MAX {
+                        try_seam(
+                            t,
+                            owner[k + w],
+                            gy * w + x,
+                            (gy + 1) * w + x,
+                            [x as f32 + 0.5, gy as f32 + 1.0],
+                        );
+                    }
+                } else {
+                    // Anti-aliased seam pixel between two pure paint interiors.
+                    if x > 0 && x + 1 < w {
+                        try_seam(
+                            owner[k - 1],
+                            owner[k + 1],
+                            gy * w + x - 1,
+                            gy * w + x + 1,
+                            center(x, gy),
+                        );
+                    }
+                    if y > 0 && y + 1 < rows {
+                        try_seam(
+                            owner[k - w],
+                            owner[k + w],
+                            (gy - 1) * w + x,
+                            (gy + 1) * w + x,
+                            center(x, gy),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    (out, seam)
 }
 
 #[cfg(test)]
@@ -1157,6 +1314,71 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn recolor_closes_soft_seam_between_abutting_gradients() {
+        // One continuous horizontal ramp split across two abutting linear gradients whose stops
+        // initially disagree across the seam x = 30.
+        let (w, h) = (60, 40);
+        let src = raster(w, h, |x, _| {
+            let v = (40.0 + 180.0 * (x as f32 + 0.5) / w as f32).round() as u8;
+            [v, 180, 60]
+        });
+        let left = Gradient {
+            geometry: Geometry::Linear {
+                from: [0.0, 0.0],
+                to: [30.0, 0.0],
+            },
+            stops: vec![
+                Stop {
+                    offset: 0.0,
+                    color: [40.0, 180.0, 60.0],
+                },
+                Stop {
+                    offset: 1.0,
+                    color: [122.0, 180.0, 60.0],
+                },
+            ],
+        };
+        let right = Gradient {
+            geometry: Geometry::Linear {
+                from: [30.0, 0.0],
+                to: [60.0, 0.0],
+            },
+            stops: vec![
+                Stop {
+                    offset: 0.0,
+                    color: [138.0, 180.0, 60.0],
+                },
+                Stop {
+                    offset: 1.0,
+                    color: [220.0, 180.0, 60.0],
+                },
+            ],
+        };
+        let mut scene = Scene {
+            width: w as u32,
+            height: h as u32,
+            scale: 1.0,
+            background: None,
+            layers: vec![
+                Layer {
+                    paint: Paint::Gradient(0),
+                    items: vec![item(rect(0.0, 0.0, 30.0, h as f32))],
+                },
+                Layer {
+                    paint: Paint::Gradient(1),
+                    items: vec![item(rect(30.0, 0.0, w as f32, h as f32))],
+                },
+            ],
+            gradients: vec![left, right],
+            palette: Vec::new(),
+        };
+        recolor(&mut scene, &src);
+        let a = scene.gradients[0].color_at([30.0, 20.0]);
+        let b = scene.gradients[1].color_at([30.0, 20.0]);
+        assert!((a[0] - b[0]).abs() <= 2.0, "seam gap {} vs {}", a[0], b[0]);
     }
 
     /// Dense Gaussian elimination of a small symmetric positive-definite system.
