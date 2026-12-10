@@ -1,17 +1,21 @@
 //! Linear and radial gradient fills.
 //!
 //! Two stages run on the segmentation before the mesh is built:
-//! 1. Smooth bands merge. Neighbors whose shared border is soft in the source (the step across
-//!    it is small next to their palette step) link up. Each linked group fits one gradient to
-//!    the source pixels of its union, and merges into a single region when that gradient beats
-//!    the flat bands. A group that fails splits at the weakest link of its maximum spanning tree
-//!    and its halves retry, so separate shaded objects never fuse.
+//! 1. Smooth bands merge. Neighbors whose shared border is soft (the step across it is small
+//!    next to their palette step) and not crisp in the source link up when one gradient explains
+//!    both. Each linked group fits one gradient to the source pixels of its union and merges
+//!    when that gradient explains its bands: it clearly beats the flat bands, or it fits every
+//!    band within a small perceptual budget, which a dense palette's nearly flat bands need. A
+//!    group that fails seeks a core of explained members, else splits at its costliest
+//!    spanning link and its halves retry, so separate shaded objects never fuse.
 //! 2. Single regions with smooth shading upgrade from a flat fill when a gradient clearly cuts
 //!    their error and its stops differ visibly.
 //!
-//! Each fit tries a linear axis (principal direction of the color slope) and radial centers at
-//! the brightest and darkest spots (elliptical and circular), then solves 2–4 piecewise-linear
-//! stops exactly by least squares over binned moments.
+//! Fits weigh pixels by how far they sit from crisp edges: the 1–2 px anti-aliased rim against
+//! a contrasting neighbor would otherwise dominate the error of thin bands and fake shading on
+//! flat shapes. Each fit tries a linear axis (principal direction of the color slope) and radial
+//! centers at the brightest and darkest spots (elliptical and circular), then solves 2–6
+//! piecewise-linear stops exactly by least squares over binned moments.
 
 use crate::color::Oklab;
 use crate::curves::P;
@@ -174,38 +178,75 @@ pub fn rgb8(c: [f32; 3]) -> [u8; 3] {
 
 /// Gradient and band thresholds.
 const BINS: usize = 64;
-const MAX_STOPS: usize = 4;
-/// An extra stop must cut the error by this factor.
+const MAX_STOPS: usize = 6;
+/// An extra stop must cut the error by this factor, by the stricter `EXTRA_STOP_GAIN` once a
+/// gradient has `COMPACT_STOPS`, and always by `STOP_MIN` per unit of pixel weight (sRGB²,
+/// summed), so near-perfect fits do not spend stops on grain.
 const STOP_GAIN: f64 = 0.9;
+const COMPACT_STOPS: usize = 4;
+const EXTRA_STOP_GAIN: f64 = 0.75;
+const STOP_MIN: f64 = 0.5;
 /// Pixel pairs straddling a soft crack step less than this fraction of the palette step.
 const SOFT_STEP: f32 = 0.4;
 /// Fraction of soft cracks for two regions to link.
 const SOFT_LINKS: f32 = 0.5;
+/// A crack is crisp when the source steps at least `CRISP_MIN` (Oklab) from the pixel before
+/// it to the pixel after it, and `CRISP_SHARP` times as far as over the three pixels just
+/// outside on either side, where a smooth ramp steps the same. Equal spans keep row or column
+/// stripes from posing as steps.
+const CRISP_MIN: f32 = 0.02;
+const CRISP_SHARP: f32 = 2.0;
+/// Fraction of crisp cracks that keeps two regions from linking.
+const CRISP_LINKS: f32 = 0.3;
+/// Fit weights of pixels on a crisp crack, which carry its anti-aliasing, and of the rings
+/// inside them, by depth. Stage 2 drops the rim and discounts a deeper crust: a flat shape's
+/// resampled edge can blend and ring over four pixels, which its own fit would read as shading.
+const CRUST: [f32; 2] = [0.125, RING_WEIGHT];
+const SINGLE_CRUST: [f32; 4] = [0.0, 0.125, 0.25, 0.5];
+/// Weight of the first ring inside a crisp rim; radial centers come from pixels at least this
+/// heavy.
+const RING_WEIGHT: f32 = 0.8;
+/// A region whose mean weight falls below this, too thin for much interior, lifts its weights
+/// toward 1 in proportion.
+const MIN_INTERIOR: f32 = 0.5;
 /// Shared border, as a fraction of the smaller perimeter, for two regions to link. Bands of
 /// one gradient share most of their outline; an object's rim meets a backdrop band briefly.
 const MIN_SHARE: f32 = 0.05;
-/// Per-pixel squared error (sRGB², summed) a group fit may leave on a member and still explain it.
+/// Per-pixel squared error (sRGB², summed) under which a neighbor counts as near a gradient.
 const EXPLAINED: f64 = 24.0;
 /// Fits run on at most this many pixels of a group, spread evenly over its members.
 const SAMPLES: usize = 12_000;
 /// Palette steps above this (Oklab) never link.
 const MAX_BAND_STEP: f32 = 0.25;
-/// A merged group's gradient must cut the squared error of its flat bands by this factor.
-const GROUP_RATIO: f64 = 0.5;
-/// A linked pair's own gradient must cut their flat error by this factor.
+/// Perceptual error budget per unit of pixel weight (sRGB², summed): a gradient that fits every
+/// member within it above the grain explains them however little it gains on flat bands, and a
+/// neighbor may join a merged gradient when neither side rises by more than it (or by
+/// `GIVE_BACK` of what that side's gradient gained on its flat bands).
+const MERGE_BUDGET: f64 = 4.0;
+const GIVE_BACK: f64 = 0.25;
+/// A linked pair's own gradient must cut their flat error by this factor, unless it fits both
+/// within `MERGE_BUDGET`.
 const PAIR_RATIO: f64 = 0.7;
-/// Pixels sampled for a pair check.
+/// Pixels sampled for a pair check, geometries searched, and stop cap. Two adjacent bands
+/// need neither six stops nor a third candidate geometry to show they share one ramp.
 const PAIR_SAMPLES: usize = 512;
+const PAIR_TOP: usize = 2;
+const PAIR_STOPS: usize = 4;
+/// Top two-stop geometries that receive the full knot search on group and single fits.
+const FIT_TOP: usize = 3;
 /// Flat error above the noise floor, as a multiple of the floor, at which merge tests take
 /// their full ratios; below it they relax in proportion.
 const GRAIN_SIGNAL: f64 = 0.5;
+/// A merged group's gradient must cut the squared error of its flat bands by this factor,
+/// unless it fits every member within `MERGE_BUDGET`.
+const GROUP_RATIO: f64 = 0.5;
+/// Fits one linked group may spend on splitting before its remaining parts stay flat.
+const GROUP_FITS: usize = 24;
+/// Fits a group's core search runs before the group splits.
+const CORE_PASSES: usize = 3;
 /// A passing core drops members whose error above the grain exceeds this multiple of their
 /// flat error above it.
 const MISFIT: f64 = 2.0;
-/// Fits a group's core search runs before the group splits.
-const CORE_PASSES: usize = 3;
-/// Fits one linked group may spend on splitting before its remaining parts stay flat.
-const GROUP_FITS: u32 = 24;
 /// Huber reweighting of fitted stops: the outlier cut in robust standard deviations, the
 /// smallest squared error (sRGB², summed) that counts as an outlier, the share of a fit's
 /// error its outliers' excess must carry to be worth a refit, and the pixels probed for that.
@@ -262,11 +303,14 @@ impl Members {
     }
 }
 
-/// Source pixels a fit runs over, and the region of each pixel.
+/// Source pixels a fit runs over, the region of each pixel, each pixel's fit weight, and
+/// whether it lies in the crust inside a crisp rim.
 struct Samples<'a> {
     w: usize,
     rgb: &'a [[u8; 3]],
     region: &'a [u32],
+    weight: &'a [f32],
+    crust: &'a [bool],
 }
 
 impl Samples<'_> {
@@ -279,39 +323,48 @@ impl Samples<'_> {
     fn color(&self, i: u32) -> [f32; 3] {
         self.rgb[i as usize].map(f32::from)
     }
+
+    fn weight(&self, i: u32) -> f32 {
+        self.weight[i as usize]
+    }
 }
 
 /// Runs both gradient stages. Merged regions are renumbered in `seg`; returns each region's
-/// gradient, if any. `filtered` judges boundary softness; `source` is what fills fit.
+/// gradient, if any. `filtered` judges boundary softness; `source` judges crispness and is
+/// what fills fit.
 pub fn apply(
     seg: &mut Segmentation,
     palette: &[[u8; 3]],
     filtered: &Raster,
     source: &Raster,
 ) -> Vec<Option<Gradient>> {
+    let crisp = crisp_cracks(seg, source);
     let region = seg.region.clone();
+    let (weight, crust) = weights(seg, &crisp, &CRUST, None);
     let sm = Samples {
         w: seg.width,
         rgb: &source.rgb,
         region: &region,
+        weight: &weight,
+        crust: &crust,
     };
     let members = Members::new(seg);
-    let ctx = Ctx::new(&members, &sm, seg, palette);
+    let ctx = Ctx::new(&members, &sm, seg, palette, None);
 
-    // Stage 1: soft borders whose two sides share one gradient link up; linked groups settle.
-    let candidates = soft_links(seg, palette, filtered);
+    // Stage 1: soft borders whose two sides share one gradient link up; linked groups merge.
+    let candidates = soft_links(seg, palette, filtered, &crisp);
     let checked: Vec<Option<Link>> = par::map_range(candidates.len(), |k| {
         let (a, b, _) = candidates[k];
-        let g = ctx.gather(&[a, b], PAIR_SAMPLES);
-        let f = fit(&g.px, &points(&g.px, &sm), &sm, &[a.min(b), a.max(b)])?;
-        g.links(f.sse).then(|| {
-            let gain = (g.flat - g.floor).max(1.0) / (f.sse - g.floor).max(1.0);
-            (a, b, gain as f32)
-        })
+        let pair = [a.min(b), a.max(b)];
+        let g = ctx.gather(&pair, PAIR_SAMPLES);
+        let f = fit_with(&g.px, &g.pts, &sm, &pair, PAIR_TOP, PAIR_STOPS)?;
+        let t = ctx.tally(&g, &pair, &f.gradient);
+        let both = t[0] + t[1];
+        explains(&g, &f, &t, PAIR_RATIO).then(|| (a, b, ((both.fit - both.flat) / both.n) as f32))
     });
     let links: Vec<Link> = checked.into_iter().flatten().collect();
     let groups = linked_groups(seg.regions.len(), &links);
-    // Soft borders that failed their pair check still guide a passing core to unlinked regions:
+    // Soft borders that failed their pair check still guide a merged part to unlinked regions:
     // a band whose own pair fit drowns in a neighbor's outliers can join a gradient that
     // already explains that neighbor.
     let mut free = vec![true; seg.regions.len()];
@@ -330,10 +383,17 @@ pub fn apply(
         ..ctx
     };
     let settled: Vec<Vec<(Vec<u32>, Gradient)>> = par::map_range(groups.len(), |g| {
-        let (regions, edges) = &groups[g];
+        let (regions, links) = &groups[g];
         let mut out = Vec::new();
         let mut budget = GROUP_FITS;
-        settle(regions.clone(), edges.clone(), &ctx, &mut budget, &mut out);
+        settle(
+            regions.clone(),
+            links.clone(),
+            &ctx,
+            &mut budget,
+            &mut Vec::new(),
+            &mut out,
+        );
         out
     });
     let mut owner: Vec<u32> = (0..seg.regions.len() as u32).collect();
@@ -355,25 +415,40 @@ pub fn apply(
     }
     let fills = merge(seg, &owner, fills);
 
-    // Stage 2: single-region upgrades.
+    // Stage 2: single-region upgrades, weighted by the merged regions' own rims.
+    let active: Vec<bool> = seg
+        .regions
+        .iter()
+        .enumerate()
+        .map(|(r, reg)| fills[r].is_none() && reg.area >= SINGLE_AREA)
+        .collect();
+    if !active.iter().any(|&a| a) {
+        return fills;
+    }
     let members = Members::new(seg);
+    let (weight, crust) = weights(seg, &crisp, &SINGLE_CRUST, Some(&active));
     let sm = Samples {
         region: &seg.region,
+        weight: &weight,
+        crust: &crust,
         ..sm
     };
-    let ctx = Ctx::new(&members, &sm, seg, palette);
+    let ctx = Ctx::new(&members, &sm, seg, palette, Some(&active));
     let upgrades: Vec<Option<Gradient>> = par::map_range(seg.regions.len(), |r| {
-        if fills[r].is_some() || seg.regions[r].area < SINGLE_AREA {
+        if !active[r] {
             return None;
         }
-        let g = ctx.gather(&[r as u32], SAMPLES);
+        let mut g = ctx.gather(&[r as u32], SAMPLES);
+        // A rim's blend can pull the palette color off a flat interior, which recolor fixes
+        // without a gradient: the region's own mean color bounds its flat error too.
+        g.flat = g.flat.min(mean_sse(&g.pts));
         // Too little error above the grain for any gradient to gain enough.
-        if g.flat - g.floor.min(g.flat) < SINGLE_GAIN * g.px.len() as f64 {
+        if g.flat - g.floor.min(g.flat) < SINGLE_GAIN * g.n {
             return None;
         }
-        let first = fit(&g.px, &points(&g.px, &sm), &sm, &[r as u32])?;
+        let first = fit(&g.px, &g.pts, &sm, &[r as u32])?;
         (g.beats(first.sse, SINGLE_RATIO)
-            && g.flat - first.sse >= SINGLE_GAIN * g.px.len() as f64
+            && g.flat - first.sse >= SINGLE_GAIN * g.n
             && first.gradient.span() >= MIN_SPAN)
             .then_some(first.gradient)
     });
@@ -382,6 +457,143 @@ pub fn apply(
         .zip(upgrades)
         .map(|(a, b)| a.or(b))
         .collect()
+}
+
+/// Crisp flags for every crack between two regions of `seg`: bit 0 for the crack to a pixel's
+/// right neighbor, bit 1 for the one below. A crack is crisp when the source completes its
+/// step within a pixel or two on each side, well above the slope beside it, so it marks an
+/// object edge rather than a contour of smooth shading however small the step. Transparent
+/// neighbors always make crisp cracks. Merging regions only removes cracks, so the flags serve
+/// every coarser segmentation too.
+fn crisp_cracks(seg: &Segmentation, source: &Raster) -> Vec<u8> {
+    let (w, h) = (seg.width, seg.height);
+    // `at(k)` is the pixel `k` steps along the crack's normal from the near side.
+    let crisp = |a: u32, b: u32, at: &dyn Fn(i64) -> usize| {
+        if a == NONE || b == NONE {
+            return true;
+        }
+        let p = |k: i64| Oklab::from_rgb8(source.rgb[at(k)]);
+        let (m1, p2) = (p(-1), p(2));
+        let step = m1.dist(p2);
+        step >= CRISP_MIN && step >= CRISP_SHARP * p(-4).dist(m1).max(p2.dist(p(5)))
+    };
+    let mut bits = vec![0u8; w * h];
+    par::chunks_mut(&mut bits, w, |y, row| {
+        for (x, b) in row.iter_mut().enumerate() {
+            let i = y * w + x;
+            let r = seg.region[i];
+            if x + 1 < w && seg.region[i + 1] != r {
+                let at = |k: i64| y * w + (x as i64 + k).clamp(0, w as i64 - 1) as usize;
+                *b |= u8::from(crisp(r, seg.region[i + 1], &at));
+            }
+            if y + 1 < h && seg.region[i + w] != r {
+                let at = |k: i64| (y as i64 + k).clamp(0, h as i64 - 1) as usize * w + x;
+                *b |= u8::from(crisp(r, seg.region[i + w], &at)) << 1;
+            }
+        }
+    });
+    bits
+}
+
+/// Fit weight of each pixel: `crust[d]` at `d` steps inside a crisp crack to another region
+/// (0 on the crack), 1 deeper. A region whose mean weight is under `MIN_INTERIOR` lifts its
+/// weights toward 1, all the way for a region that is all rim. Also flags the crust pixels,
+/// the ones within `crust.len()` steps, of regions with enough interior to go unlifted.
+/// When `active` is `Some`, inactive regions skip crust expansion and keep weight 1.
+fn weights(
+    seg: &Segmentation,
+    crisp: &[u8],
+    crust: &[f32],
+    active: Option<&[bool]>,
+) -> (Vec<f32>, Vec<bool>) {
+    let (w, h) = (seg.width, seg.height);
+    let mut depth = vec![u8::MAX; w * h];
+    let rim_rows: Vec<Vec<u32>> = par::map_range(h, |y| {
+        let mut out = Vec::new();
+        for x in 0..w {
+            let i = y * w + x;
+            let r = seg.region[i];
+            if r == NONE || active.is_some_and(|a| !a[r as usize]) {
+                continue;
+            }
+            // Whether the crack whose flags sit on pixel `at` leads to another region.
+            let across = |j: usize, at: usize, bit: u8| seg.region[j] != r && crisp[at] & bit != 0;
+            if (x + 1 < w && across(i + 1, i, 1))
+                || (x > 0 && across(i - 1, i - 1, 1))
+                || (y + 1 < h && across(i + w, i, 2))
+                || (y > 0 && across(i - w, i - w, 2))
+            {
+                out.push(i as u32);
+            }
+        }
+        out
+    });
+    let mut frontier: Vec<u32> = Vec::with_capacity(rim_rows.iter().map(Vec::len).sum());
+    for row in rim_rows {
+        for i in row {
+            depth[i as usize] = 0;
+            frontier.push(i);
+        }
+    }
+    let mut crust_px = frontier.clone();
+    let mut next = Vec::new();
+    for d in 1..crust.len() as u8 {
+        next.clear();
+        for &idx in &frontier {
+            let i = idx as usize;
+            let r = seg.region[i];
+            let (x, y) = (i % w, i / w);
+            let mut push = |j: usize| {
+                if depth[j] == u8::MAX && seg.region[j] == r {
+                    depth[j] = d;
+                    next.push(j as u32);
+                }
+            };
+            if x + 1 < w {
+                push(i + 1);
+            }
+            if x > 0 {
+                push(i - 1);
+            }
+            if y + 1 < h {
+                push(i + w);
+            }
+            if y > 0 {
+                push(i - w);
+            }
+        }
+        crust_px.extend_from_slice(&next);
+        std::mem::swap(&mut frontier, &mut next);
+    }
+    // Every non-crust pixel has weight 1; subtract the crust shortfall from each region's area.
+    let mut deficit = vec![0f64; seg.regions.len()];
+    for &idx in &crust_px {
+        let i = idx as usize;
+        let r = seg.region[i] as usize;
+        deficit[r] += 1.0 - crust[depth[i] as usize] as f64;
+    }
+    let lift: Vec<f32> = seg
+        .regions
+        .iter()
+        .enumerate()
+        .map(|(r, reg)| {
+            let n = reg.area.max(1) as f64;
+            let mean = ((n - deficit[r]) / n) as f32;
+            (1.0 - mean / MIN_INTERIOR).max(0.0)
+        })
+        .collect();
+    let mut weight = vec![1f32; w * h];
+    let mut in_crust = vec![false; w * h];
+    for &idx in &crust_px {
+        let i = idx as usize;
+        let r = seg.region[i] as usize;
+        let base = crust[depth[i] as usize];
+        weight[i] = base + (1.0 - base) * lift[r];
+        if lift[r] == 0.0 {
+            in_crust[i] = true;
+        }
+    }
+    (weight, in_crust)
 }
 
 /// A pixel's squared error (sRGB², summed) under its region's flat paint, and its grain: half
@@ -393,11 +605,13 @@ struct PixelErr {
     grain: Option<f32>,
 }
 
-/// What group fits share: region pixels, source colors, and each pixel's flat error and grain.
+/// What group fits share: region pixels, source colors and weights, each pixel's flat error and
+/// grain, and each region's total weight.
 struct Ctx<'a> {
     members: &'a Members,
     sm: &'a Samples<'a>,
     errs: Vec<PixelErr>,
+    mass: Vec<f64>,
     /// Soft borders that touch a region in no linked group, and which regions those are.
     loose: Vec<Link>,
     free: Vec<bool>,
@@ -409,6 +623,7 @@ impl<'a> Ctx<'a> {
         sm: &'a Samples<'a>,
         seg: &Segmentation,
         palette: &[[u8; 3]],
+        active: Option<&[bool]>,
     ) -> Self {
         let paint: Vec<[f32; 3]> = seg
             .regions
@@ -421,7 +636,7 @@ impl<'a> Ctx<'a> {
             for (x, e) in row.iter_mut().enumerate() {
                 let i = y * w + x;
                 let r = sm.region[i];
-                if r == NONE {
+                if r == NONE || active.is_some_and(|a| !a[r as usize]) {
                     continue;
                 }
                 let c = sm.color(i as u32);
@@ -432,10 +647,21 @@ impl<'a> Ctx<'a> {
                 };
             }
         });
+        let mass = par::map_range(seg.regions.len(), |r| {
+            if active.is_some_and(|a| !a[r]) {
+                return 0.0;
+            }
+            members
+                .of(r as u32)
+                .iter()
+                .map(|&i| sm.weight(i) as f64)
+                .sum()
+        });
         Self {
             members,
             sm,
             errs,
+            mass,
             loose: Vec::new(),
             free: Vec::new(),
         }
@@ -449,47 +675,140 @@ impl<'a> Ctx<'a> {
         self.errs[i as usize].grain.map(f64::from)
     }
 
-    /// Evenly spread sample pixels of the regions, and their squared error as flat fills.
+    /// Total pixel weight of a set of regions.
+    fn mass(&self, regions: &[u32]) -> u64 {
+        regions.iter().map(|&r| self.mass[r as usize] as u64).sum()
+    }
+
+    /// Evenly spread sample pixels of the regions, with their points and their weighted squared
+    /// error as flat fills.
     fn gather(&self, regions: &[u32], cap: usize) -> Gathered {
         let total: usize = regions.iter().map(|&r| self.members.of(r).len()).sum();
         let stride = total.div_ceil(cap).max(1);
         let mut px = Vec::with_capacity(total / stride + regions.len());
-        let mut flat = 0f64;
+        let (mut flat, mut n) = (0f64, 0f64);
         let mut noise = [0f64; 2];
         for &r in regions {
-            for &i in self.members.of(r).iter().step_by(stride) {
+            let own = self.members.of(r);
+            for &i in own.iter().step_by(stride) {
                 px.push(i);
-                flat += self.flat(i);
+                let w = self.sm.weight(i) as f64;
+                n += w;
+                flat += w * self.flat(i);
                 if let Some(d) = self.grain(i) {
-                    noise[0] += d;
-                    noise[1] += 1.0;
+                    noise[0] += w * d;
+                    noise[1] += w;
                 }
             }
         }
-        let floor = noise[0] / noise[1].max(1.0) * px.len() as f64;
-        Gathered { px, flat, floor }
+        let floor = noise[0] / noise[1].max(1e-9) * n;
+        let pts = points(&px, self.sm);
+        Gathered {
+            px,
+            pts,
+            flat,
+            floor,
+            n,
+        }
+    }
+
+    /// Per region of the sorted `regions`: the weight, flat error and error under `gradient` of
+    /// its pixels among `g`'s samples.
+    fn tally(&self, g: &Gathered, regions: &[u32], gradient: &Gradient) -> Vec<Tally> {
+        let mut out = vec![Tally::default(); regions.len()];
+        // Grain sum and grain weight per region.
+        let mut grain = vec![[0f64; 2]; regions.len()];
+        let shade = gradient.shader();
+        let mut k = 0;
+        for (&i, s) in g.px.iter().zip(&g.pts) {
+            let r = self.sm.region[i as usize];
+            // Samples come region by region, so the lookup rarely moves.
+            if regions[k] != r {
+                k = regions.binary_search(&r).expect("sampled region");
+            }
+            let w = s.w as f64;
+            let t = &mut out[k];
+            let (flat, fit) = (self.flat(i), sq_dist(s.c, shade.at(s.p)));
+            t.n += w;
+            t.flat += w * flat;
+            t.fit += w * fit;
+            if self.sm.crust[i as usize] {
+                t.crust += w * flat;
+            }
+            if let Some(d) = self.grain(i) {
+                grain[k][0] += w * d;
+                grain[k][1] += w;
+            }
+        }
+        // Means per unit weight, scaled to each region's whole weight.
+        for ((t, &r), gr) in out.iter_mut().zip(regions).zip(&grain) {
+            let mass = self.mass[r as usize];
+            let scale = mass / t.n.max(1e-9);
+            *t = Tally {
+                n: mass,
+                flat: t.flat * scale,
+                fit: t.fit * scale,
+                floor: gr[0] / gr[1].max(1e-9) * mass,
+                crust: t.crust * scale,
+            };
+        }
+        out
     }
 }
 
-/// Sample pixels of a region set, their squared error as flat fills, and the noise floor: the
-/// squared error any smooth fill leaves, from differences between neighboring pixels.
+/// Weight, flat error, gradient error, noise floor and the flat error on its crisp rim of a
+/// region or part (weighted sRGB², summed).
+#[derive(Clone, Copy, Default)]
+struct Tally {
+    n: f64,
+    flat: f64,
+    fit: f64,
+    floor: f64,
+    crust: f64,
+}
+
+impl std::ops::Add for Tally {
+    type Output = Tally;
+    fn add(self, o: Tally) -> Tally {
+        Tally {
+            n: self.n + o.n,
+            flat: self.flat + o.flat,
+            fit: self.fit + o.fit,
+            floor: self.floor + o.floor,
+            crust: self.crust + o.crust,
+        }
+    }
+}
+
+/// Whether two sides may share one gradient, given each side's tally under it and its current
+/// mean error per unit weight (`INFINITY` for a flat band). Neither side's mean error may rise
+/// over the better of its current fill and its flat bands by more than `MERGE_BUDGET`, or by
+/// `GIVE_BACK` of its gradient's gain on the flat bands, so repeated joins cannot drift.
+fn joins(sides: [(Tally, f64); 2]) -> bool {
+    sides.into_iter().all(|(t, current)| {
+        let flat = t.flat / t.n;
+        let base = flat.min(current);
+        t.n > 0.0 && t.fit / t.n - base <= MERGE_BUDGET.max(GIVE_BACK * (flat - base))
+    })
+}
+
+/// Sample pixels of a region set, their points, their weighted squared error as flat fills,
+/// the noise floor (the squared error any smooth fill leaves, from differences between
+/// neighboring pixels), and their total weight.
 #[derive(Clone)]
 struct Gathered {
     px: Vec<u32>,
+    pts: Vec<Pt>,
     flat: f64,
     floor: f64,
+    n: f64,
 }
 
 impl Gathered {
     /// Whether `sse` cuts the flat error above the noise floor by `ratio`.
     fn beats(&self, sse: f64, ratio: f64) -> bool {
         let excess = |e: f64| (e - self.floor).max(0.0);
-        excess(sse) <= ratio * excess(self.flat).max(1e-9 * self.px.len() as f64)
-    }
-
-    /// `relaxed` at the pair ratio, for a link between two bands.
-    fn links(&self, sse: f64) -> bool {
-        self.relaxed(sse, PAIR_RATIO)
+        excess(sse) <= ratio * excess(self.flat).max(1e-9 * self.n)
     }
 
     /// `beats` with `ratio` relaxed for faint bands. Bands whose flat error barely rises above
@@ -510,65 +829,82 @@ fn sq_dist(a: [f32; 3], b: [f32; 3]) -> f64 {
     (0..3).map(|k| ((a[k] - b[k]) as f64).powi(2)).sum()
 }
 
-/// A soft border between two regions: `(a, b, weight)` with `a < b`.
+/// A soft border between two regions: `(a, b, cost)` with `a < b`, the cost being the pair's
+/// mean error change per unit weight under one gradient against its flat bands. A group that
+/// splits cuts its costliest spanning link.
 type Link = (u32, u32, f32);
 
-/// Region pairs whose shared border is mostly soft in the filtered raster and long relative
-/// to the smaller region's perimeter. The weight (soft fraction × shared share) is lowest on
-/// the most edge-like, least shared border.
-fn soft_links(seg: &Segmentation, palette: &[[u8; 3]], filtered: &Raster) -> Vec<Link> {
+/// One crack between two regions: their pair key, whether their palette step may link, and
+/// whether the crack is soft and crisp.
+struct Crack {
+    key: u64,
+    eligible: bool,
+    soft: bool,
+    crisp: bool,
+}
+
+/// Region pairs whose shared border is mostly soft in the filtered raster, seldom crisp in the
+/// source, and long relative to the smaller region's perimeter.
+fn soft_links(
+    seg: &Segmentation,
+    palette: &[[u8; 3]],
+    filtered: &Raster,
+    crisp: &[u8],
+) -> Vec<Link> {
     let (w, h) = (seg.width, seg.height);
     let pal: Vec<Oklab> = palette.iter().map(|&c| Oklab::from_rgb8(c)).collect();
     let label = |r: u32| seg.regions[r as usize].label as usize;
-    // Per row: `(pair key, eligible, soft)` for every crack between two different regions.
-    let rows: Vec<Vec<(u64, bool, bool)>> = par::map_range(h, |y| {
+    let rows: Vec<Vec<Crack>> = par::map_range(h, |y| {
         let mut out = Vec::new();
-        let mut visit = |i: usize, j: usize| {
+        let mut visit = |i: usize, j: usize, bit: u8| {
             let (a, b) = (seg.region[i], seg.region[j]);
             if a == b || a == NONE || b == NONE {
                 return;
             }
             let key = ((a.min(b) as u64) << 32) | a.max(b) as u64;
             let step = pal[label(a)].dist(pal[label(b)]);
-            if step > MAX_BAND_STEP {
-                out.push((key, false, false));
-                return;
-            }
             let jump = Oklab::from_rgb8(filtered.rgb[i]).dist(Oklab::from_rgb8(filtered.rgb[j]));
-            out.push((key, true, jump < SOFT_STEP * step));
+            out.push(Crack {
+                key,
+                eligible: step <= MAX_BAND_STEP,
+                soft: jump < SOFT_STEP * step,
+                crisp: crisp[i] & bit != 0,
+            });
         };
         for x in 0..w {
             let i = y * w + x;
             if x + 1 < w {
-                visit(i, i + 1);
+                visit(i, i + 1, 1);
             }
             if y + 1 < h {
-                visit(i, i + w);
+                visit(i, i + w, 2);
             }
         }
         out
     });
-    let mut cracks: Vec<(u64, bool, bool)> = rows.into_iter().flatten().collect();
-    cracks.sort_unstable_by_key(|c| c.0);
-    let runs: Vec<&[(u64, bool, bool)]> = cracks.chunk_by(|a, b| a.0 == b.0).collect();
+    let mut cracks: Vec<Crack> = rows.into_iter().flatten().collect();
+    cracks.sort_unstable_by_key(|c| c.key);
+    let runs: Vec<&[Crack]> = cracks.chunk_by(|a, b| a.key == b.key).collect();
     let mut perimeter = vec![0u32; seg.regions.len()];
     for run in &runs {
-        let key = run[0].0;
+        let key = run[0].key;
         perimeter[(key >> 32) as usize] += run.len() as u32;
         perimeter[key as u32 as usize] += run.len() as u32;
     }
     let mut links = Vec::new();
     for run in runs {
-        let key = run[0].0;
+        let key = run[0].key;
         let (a, b) = ((key >> 32) as u32, key as u32);
-        if !run[0].1 || run.len() < 4 {
+        if !run[0].eligible || run.len() < 4 {
             continue;
         }
-        let soft = run.iter().filter(|c| c.2).count() as f32 / run.len() as f32;
-        let share =
-            run.len() as f32 / perimeter[a as usize].min(perimeter[b as usize]).max(1) as f32;
-        if soft >= SOFT_LINKS && share >= MIN_SHARE {
-            links.push((a, b, soft * share));
+        let share_of = |f: fn(&Crack) -> bool| run.iter().filter(|c| f(c)).count() as f32;
+        let len = run.len() as f32;
+        let soft = share_of(|c| c.soft) / len;
+        let crisp = share_of(|c| c.crisp) / len;
+        let share = len / perimeter[a as usize].min(perimeter[b as usize]).max(1) as f32;
+        if soft >= SOFT_LINKS && crisp < CRISP_LINKS && share >= MIN_SHARE {
+            links.push((a, b, 0.0));
         }
     }
     links
@@ -640,15 +976,29 @@ fn components(
     out
 }
 
-/// Fits a linked group and merges it when the gradient clearly beats its flat bands. Otherwise
-/// a robust core is sought: members the fit explains (or the best-explained half) refit, and
-/// membership updates a few times. A core that passes merges and the rest retries; with no
-/// core, the group splits at the weakest link of its maximum spanning tree.
+/// Whether one gradient explains a set of regions (with `t` their tallies under it): it cuts
+/// their flat error above the grain by `ratio`, or it fits every member to within
+/// `MERGE_BUDGET` per unit weight above that member's grain and the anti-aliasing its flat
+/// fill already misses on its rim. The second catches bands too faint for a ratio to show, as
+/// when a dense palette slices a ramp into nearly flat steps.
+fn explains(g: &Gathered, f: &Fit, t: &[Tally], ratio: f64) -> bool {
+    let sum = t.iter().fold(Tally::default(), |s, &v| s + v);
+    g.relaxed(f.sse, ratio)
+        || (sum.fit <= sum.flat
+            && t.iter()
+                .all(|t| t.n > 0.0 && (t.fit - t.floor - t.crust) / t.n <= MERGE_BUDGET))
+}
+
+/// Fits a linked group and merges it when one gradient explains its bands. Otherwise a robust
+/// core is sought: members the fit explains (or the best-explained half) refit, and membership
+/// updates a few times. A core that passes merges, widens, and the rest retries; with no core,
+/// the group splits at the costliest link of its minimum-cost spanning tree.
 fn settle(
     regions: Vec<u32>,
     links: Vec<Link>,
     ctx: &Ctx,
-    budget: &mut u32,
+    budget: &mut usize,
+    taken: &mut Vec<u32>,
     out: &mut Vec<(Vec<u32>, Gradient)>,
 ) {
     if regions.len() < 2 || *budget == 0 {
@@ -667,30 +1017,31 @@ fn settle(
         } else {
             ctx.gather(&core, SAMPLES)
         };
-        let pts = points(&g.px, ctx.sm);
-        let Some(f) = fit(&g.px, &pts, ctx.sm, &core) else {
+        let Some(f) = fit(&g.px, &g.pts, ctx.sm, &core) else {
             break;
         };
-        if g.relaxed(f.sse, GROUP_RATIO) {
-            let mut f = robust(f, &pts);
-            if let Some((pruned, pf)) = prune(&core, &f, &g.px, &regions, &links, ctx) {
+        let tt = ctx.tally(&g, &core, &f.gradient);
+        if explains(&g, &f, &tt, GROUP_RATIO) {
+            let mut f = robust(f, &g.pts);
+            if let Some((pruned, pf)) = prune(&core, &f, &g, &regions, &links, ctx) {
                 (core, f) = (pruned, pf);
             }
-            grow(&mut core, &mut f, &links, ctx);
+            for &r in &core {
+                taken.insert(taken.partition_point(|&x| x < r), r);
+            }
+            grow(&mut core, &mut f, &links, taken, ctx);
             let mut group = core.clone();
             // The largest member first: it keeps its id and lends its label to the union.
             group.sort_by_key(|&r| std::cmp::Reverse(ctx.members.of(r).len()));
             out.push((group, f.gradient));
-            let rest: Vec<u32> = regions
+            let left: Vec<bool> = regions
                 .iter()
-                .copied()
-                .filter(|r| core.binary_search(r).is_err())
+                .map(|r| taken.binary_search(r).is_err())
                 .collect();
-            for (rs, ls) in components(&regions, &links, |r| {
-                usize::from(core.binary_search(&r).is_ok())
-            }) {
-                if rs.iter().all(|r| rest.binary_search(r).is_ok()) {
-                    settle(rs, ls, ctx, budget, out);
+            let parts = components(&regions, &links, |r| usize::from(left[index(r)]));
+            for (rs, ls) in parts {
+                if rs.iter().all(|&r| left[index(r)]) {
+                    settle(rs, ls, ctx, budget, taken, out);
                 }
             }
             return;
@@ -700,31 +1051,17 @@ fn settle(
             break;
         }
         // Outliers caught in a few members would tilt the fit that judges every member.
-        let f = robust(f, &pts);
-        // Each member's error under this fit against its own flat band, over the whole group.
-        let mut err = vec![[0f64; 5]; regions.len()];
-        let shade = f.gradient.shader();
-        for &i in &all.px {
-            let k = index(ctx.sm.region[i as usize]);
-            let c = ctx.sm.color(i);
-            err[k][0] += sq_dist(c, shade.at(ctx.sm.pos(i)));
-            err[k][1] += ctx.flat(i);
-            err[k][2] += 1.0;
-            if let Some(d) = ctx.grain(i) {
-                err[k][3] += d;
-                err[k][4] += 1.0;
-            }
-        }
-        // Errors above each member's noise floor.
-        for e in &mut err {
-            let floor = e[3] / e[4].max(1.0) * e[2];
-            e[0] = (e[0] - floor).max(0.0);
-            e[1] = (e[1] - floor).max(0.0);
-        }
-        let total: f64 = err.iter().map(|e| e[2]).sum();
+        let f = robust(f, &g.pts);
+        // Each member's error under this fit against its own flat band, over the whole group,
+        // above its noise floor.
+        let err = ctx.tally(&all, &regions, &f.gradient);
+        let total: f64 = err.iter().map(|e| e.n).sum();
         let mut order: Vec<usize> = (0..regions.len()).collect();
         // A narrow band's flat error is tiny, so a small absolute miss still counts as explained.
-        let ratio = |k: usize| err[k][0] / err[k][1].max(EXPLAINED * err[k][2]).max(1.0);
+        let ratio = |k: usize| {
+            let e = err[k];
+            (e.fit - e.floor).max(0.0) / (e.flat - e.floor).max(EXPLAINED * e.n).max(1.0)
+        };
         order.sort_by(|&a, &b| ratio(a).total_cmp(&ratio(b)));
         let mut keep = vec![false; regions.len()];
         let mut mass = 0.0;
@@ -734,14 +1071,14 @@ fn settle(
                 break;
             }
             keep[k] = true;
-            mass += err[k][2];
+            mass += err[k].n;
         }
         // The heaviest linked component of the kept members becomes the next core.
         let parts = components(&regions, &links, |r| usize::from(keep[index(r)]));
         let Some(next) = parts
             .into_iter()
             .filter(|(rs, _)| keep[index(rs[0])])
-            .max_by_key(|(rs, _)| rs.iter().map(|&r| ctx.members.of(r).len()).sum::<usize>())
+            .max_by_key(|(rs, _)| ctx.mass(rs))
             .map(|(rs, _)| rs)
         else {
             break;
@@ -752,10 +1089,10 @@ fn settle(
         core = next;
     }
     let mut tree = spanning_tree(&regions, &links);
-    let Some(weakest) = (0..tree.len()).min_by(|&a, &b| tree[a].2.total_cmp(&tree[b].2)) else {
+    let Some(costliest) = (0..tree.len()).max_by(|&a, &b| tree[a].2.total_cmp(&tree[b].2)) else {
         return;
     };
-    tree.swap_remove(weakest);
+    tree.swap_remove(costliest);
     let halves = components(&regions, &tree, |_| 0);
     let mut side = vec![0usize; regions.len()];
     for (k, (rs, _)) in halves.iter().enumerate() {
@@ -764,7 +1101,7 @@ fn settle(
         }
     }
     for (rs, ls) in components(&regions, &links, |r| side[index(r)]) {
-        settle(rs, ls, ctx, budget, out);
+        settle(rs, ls, ctx, budget, taken, out);
     }
 }
 
@@ -773,32 +1110,16 @@ fn settle(
 fn prune(
     core: &[u32],
     f: &Fit,
-    px: &[u32],
+    g: &Gathered,
     regions: &[u32],
     links: &[Link],
     ctx: &Ctx,
 ) -> Option<(Vec<u32>, Fit)> {
-    // Per member: gradient error, flat error, samples, grain sum, grain samples.
-    let mut err = vec![[0f64; 5]; core.len()];
-    let shade = f.gradient.shader();
-    for &i in px {
-        let k = core
-            .binary_search(&ctx.sm.region[i as usize])
-            .expect("core member");
-        let c = ctx.sm.color(i);
-        err[k][0] += sq_dist(c, shade.at(ctx.sm.pos(i)));
-        err[k][1] += ctx.flat(i);
-        err[k][2] += 1.0;
-        if let Some(d) = ctx.grain(i) {
-            err[k][3] += d;
-            err[k][4] += 1.0;
-        }
-    }
+    let err = ctx.tally(g, core, &f.gradient);
     let keep = |r: u32| {
         core.binary_search(&r).is_ok_and(|k| {
             let e = err[k];
-            let floor = e[3] / e[4].max(1.0) * e[2];
-            (e[0] - floor).max(0.0) <= MISFIT * (e[1] - floor).max(EXPLAINED * e[2])
+            (e.fit - e.floor).max(0.0) <= MISFIT * (e.flat - e.floor).max(EXPLAINED * e.n)
         })
     };
     if core.iter().all(|&r| keep(r)) {
@@ -807,99 +1128,27 @@ fn prune(
     let next = components(regions, links, |r| usize::from(keep(r)))
         .into_iter()
         .filter(|(rs, _)| keep(rs[0]))
-        .max_by_key(|(rs, _)| rs.iter().map(|&r| ctx.members.of(r).len()).sum::<usize>())?
+        .max_by_key(|(rs, _)| ctx.mass(rs))?
         .0;
     if next.len() < 2 {
         return None;
     }
     let g = ctx.gather(&next, SAMPLES);
-    let pts = points(&g.px, ctx.sm);
-    let refit = fit(&g.px, &pts, ctx.sm, &next)?;
-    g.relaxed(refit.sse, GROUP_RATIO)
-        .then(|| (next, robust(refit, &pts)))
+    let refit = fit(&g.px, &g.pts, ctx.sm, &next)?;
+    explains(
+        &g,
+        &refit,
+        &ctx.tally(&g, &next, &refit.gradient),
+        GROUP_RATIO,
+    )
+    .then(|| (next, robust(refit, &g.pts)))
 }
 
-/// Widens a passing core with the members its first fit left out, and with soft neighbors in
-/// no linked group. A polluted group fit can exclude bands that belong to the core's gradient
-/// (often ones past its end, where a pad reads wrong), so each neighbor, largest first, joins
-/// when one gradient over core and neighbor leaves no more error on the same pixels than the
-/// core's gradient plus the neighbor's flat band. Neighbors the core's gradient misses by far
-/// (another object) are passed over without a fit.
-fn grow(core: &mut Vec<u32>, f: &mut Fit, links: &[Link], ctx: &Ctx) {
-    let mut rejected: Vec<u32> = Vec::new();
-    let mut misses = 0;
-    while misses < GROW_MISSES {
-        let inside = |r: u32| core.binary_search(&r).is_ok();
-        let across = |&(a, b, _): &Link| match (inside(a), inside(b)) {
-            (true, false) => Some(b),
-            (false, true) => Some(a),
-            _ => None,
-        };
-        let loose = ctx
-            .loose
-            .iter()
-            .filter_map(across)
-            .filter(|&r| ctx.free[r as usize]);
-        let Some(next) = links
-            .iter()
-            .filter_map(across)
-            .chain(loose)
-            .filter(|r| !rejected.contains(r))
-            .max_by_key(|&r| (ctx.members.of(r).len(), r))
-        else {
-            return;
-        };
-        let own = ctx.members.of(next);
-        let (mut near, mut flat) = (0f64, 0f64);
-        let shade = f.gradient.shader();
-        for &i in own.iter().step_by(own.len().div_ceil(SCREEN_SAMPLES)) {
-            let c = ctx.sm.color(i);
-            near += sq_dist(c, shade.at(ctx.sm.pos(i)));
-            flat += ctx.flat(i).max(EXPLAINED);
-        }
-        if near > SCREEN * flat {
-            rejected.push(next);
-            continue;
-        }
-        let mut union = core.clone();
-        union.insert(union.partition_point(|&r| r < next), next);
-        let g = ctx.gather(&union, SAMPLES);
-        let Some(joined) = restop(f.gradient.geometry, &points(&g.px, ctx.sm)) else {
-            rejected.push(next);
-            misses += 1;
-            continue;
-        };
-        // Error change in pixels: the core from its samples, scaled by their stride, and the
-        // neighbor from its own denser samples, since a small one gets few in the union.
-        let joined_shade = joined.gradient.shader();
-        let after = |i: u32| sq_dist(ctx.sm.color(i), joined_shade.at(ctx.sm.pos(i)));
-        let total: usize = union.iter().map(|&r| ctx.members.of(r).len()).sum();
-        let core_change: f64 =
-            g.px.iter()
-                .filter(|&&i| ctx.sm.region[i as usize] != next)
-                .map(|&i| after(i) - sq_dist(ctx.sm.color(i), shade.at(ctx.sm.pos(i))))
-                .sum();
-        let step = own.len().div_ceil(SAMPLES).max(1);
-        let own_change: f64 = own
-            .iter()
-            .step_by(step)
-            .map(|&i| after(i) - ctx.flat(i))
-            .sum();
-        if core_change * total.div_ceil(SAMPLES).max(1) as f64 + own_change * step as f64 <= 0.0 {
-            *core = union;
-            *f = joined;
-        } else {
-            rejected.push(next);
-            misses += 1;
-        }
-    }
-}
-
-/// Maximum spanning tree (Kruskal) of a group's links.
+/// Minimum-cost spanning tree (Kruskal) of a group's links.
 fn spanning_tree(regions: &[u32], links: &[Link]) -> Vec<Link> {
     let index = |r: u32| regions.binary_search(&r).expect("group member") as u32;
     let mut sorted = links.to_vec();
-    sorted.sort_by(|a, b| b.2.total_cmp(&a.2));
+    sorted.sort_by(|a, b| a.2.total_cmp(&b.2));
     let mut uf: Vec<u32> = (0..regions.len() as u32).collect();
     let mut tree = Vec::new();
     for l in sorted {
@@ -910,6 +1159,79 @@ fn spanning_tree(regions: &[u32], links: &[Link]) -> Vec<Link> {
         }
     }
     tree
+}
+
+/// Widens a passing core with soft neighbors no core took: members of its group its first fit
+/// left out (often bands past its end, where a pad reads wrong) and regions in no linked group.
+/// A neighbor, largest first, joins when the core's gradient restopped over both `joins` them;
+/// one the core's gradient misses by far (another object) is passed over without a fit.
+fn grow(core: &mut Vec<u32>, f: &mut Fit, links: &[Link], taken: &mut Vec<u32>, ctx: &Ctx) {
+    let mut rejected: Vec<u32> = Vec::new();
+    let mut misses = 0;
+    while misses < GROW_MISSES {
+        let inside = |r: u32| core.binary_search(&r).is_ok();
+        let across = |&(a, b, _): &Link| match (inside(a), inside(b)) {
+            (true, false) => Some(b),
+            (false, true) => Some(a),
+            _ => None,
+        };
+        let ours = links
+            .iter()
+            .filter_map(across)
+            .filter(|r| taken.binary_search(r).is_err());
+        let loose = ctx
+            .loose
+            .iter()
+            .filter_map(across)
+            .filter(|&r| ctx.free[r as usize]);
+        let Some(next) = ours
+            .chain(loose)
+            .filter(|r| !rejected.contains(r))
+            .max_by_key(|&r| (ctx.members.of(r).len(), r))
+        else {
+            break;
+        };
+        let own = ctx.members.of(next);
+        let (mut near, mut flat) = (0f64, 0f64);
+        let shade = f.gradient.shader();
+        for &i in own.iter().step_by(own.len().div_ceil(SCREEN_SAMPLES)) {
+            let w = ctx.sm.weight(i) as f64;
+            near += w * sq_dist(ctx.sm.color(i), shade.at(ctx.sm.pos(i)));
+            flat += w * ctx.flat(i).max(EXPLAINED);
+        }
+        if near > SCREEN * flat {
+            rejected.push(next);
+            continue;
+        }
+        let mut union = core.clone();
+        union.insert(union.partition_point(|&r| r < next), next);
+        let g = ctx.gather(&union, SAMPLES);
+        let Some(joined) = restop(f.gradient.geometry, &g.pts) else {
+            rejected.push(next);
+            misses += 1;
+            continue;
+        };
+        let k = union.binary_search(&next).expect("union member");
+        let side = |t: &[Tally]| {
+            let core = t
+                .iter()
+                .enumerate()
+                .filter(|&(j, _)| j != k)
+                .fold(Tally::default(), |s, (_, &v)| s + v);
+            (core, t[k])
+        };
+        let (core_now, _) = side(&ctx.tally(&g, &union, &f.gradient));
+        let (core_after, own_after) = side(&ctx.tally(&g, &union, &joined.gradient));
+        let current = core_now.fit / core_now.n.max(1e-9);
+        if joins([(core_after, current), (own_after, f64::INFINITY)]) {
+            *core = union;
+            *f = joined;
+            taken.insert(taken.partition_point(|&r| r < next), next);
+        } else {
+            rejected.push(next);
+            misses += 1;
+        }
+    }
 }
 
 /// Builds the merged segmentation: each region joins `owner[r]` (a group head or itself).
@@ -966,30 +1288,39 @@ pub struct Fit {
     pub sse: f64,
 }
 
-/// A sample's position and source color, packed so fits stream through memory.
+/// A sample's position, source color and fit weight, packed so fits stream through memory.
 #[derive(Clone, Copy)]
 struct Pt {
     p: P,
     c: [f32; 3],
+    w: f32,
 }
 
 /// Best linear or radial gradient through the pixels `px` (with their `points`) of the sorted
-/// `regions`.
+/// `regions`. Its error is weighted by the points' weights.
 fn fit(px: &[u32], pts: &[Pt], sm: &Samples, regions: &[u32]) -> Option<Fit> {
+    fit_with(px, pts, sm, regions, FIT_TOP, MAX_STOPS)
+}
+
+fn fit_with(
+    px: &[u32],
+    pts: &[Pt],
+    sm: &Samples,
+    regions: &[u32],
+    top: usize,
+    max_stops: usize,
+) -> Option<Fit> {
     if px.len() < 8 {
         return None;
     }
     let mut cands: Vec<Geometry> = linear_axis(pts).into_iter().collect();
     cands.extend(radial_axes(pts));
     cands.extend(radial_from_slopes(px, sm, regions, pts));
-    // Two-stop fits rank the geometries; the best two get the full stop search.
+    // Two-stop fits rank the geometries; the best `top` get the full stop search.
     let cc = sum_cc(pts, None);
     let mut base = Moments::default();
     for s in pts {
-        base.n += 1.0;
-        for k in 0..3 {
-            base.c[k] += s.c[k] as f64;
-        }
+        base.add(s.c, 0.0, s.w as f64);
     }
     let big = pts.len() >= 4096;
     let mut ranked: Vec<(f64, Spread)> = each(big, cands.len(), |k| {
@@ -1000,8 +1331,8 @@ fn fit(px: &[u32], pts: &[Pt], sm: &Samples, regions: &[u32]) -> Option<Fit> {
     .flatten()
     .collect();
     ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
-    each(big, ranked.len().min(2), |k| {
-        ranked[k].1.binned(pts, None, cc).stops(MAX_STOPS)
+    each(big, ranked.len().min(top), |k| {
+        ranked[k].1.binned(pts, None, cc).stops(max_stops)
     })
     .into_iter()
     .flatten()
@@ -1022,6 +1353,7 @@ fn points(px: &[u32], sm: &Samples) -> Vec<Pt> {
         .map(|&i| Pt {
             p: sm.pos(i),
             c: sm.color(i),
+            w: sm.weight(i),
         })
         .collect()
 }
@@ -1056,24 +1388,28 @@ fn restop(geometry: Geometry, pts: &[Pt]) -> Option<Fit> {
 
 /// Huber reweighting of a fit's stops: pixels far off it (a neighbor's halo or highlight caught
 /// in a member) lose weight, so they cannot claim a stop the bulk of the pixels needs. The
-/// returned error stays the plain squared error over every pixel.
+/// returned error stays the squared error over every pixel at its own weight.
 fn robust(best: Fit, pts: &[Pt]) -> Fit {
     let shade = best.gradient.shader();
     let miss = |s: &Pt| sq_dist(s.c, shade.at(s.p)) as f32;
     // A strided probe decides whether outliers matter; most fits keep their stops.
-    let probe: Vec<f32> = pts
+    let probe: Vec<(f32, f32)> = pts
         .iter()
         .step_by(pts.len().div_ceil(ROBUST_PROBE))
-        .map(miss)
+        .map(|s| (miss(s), s.w))
         .collect();
-    let mut sorted = probe.clone();
+    let mut sorted: Vec<f32> = probe.iter().map(|p| p.0).collect();
     let median = *sorted
         .select_nth_unstable_by(probe.len() / 2, f32::total_cmp)
         .1;
     let limit = (HUBER * HUBER * median).max(MIN_OUTLIER);
-    // Outliers carrying little of the error cannot pull a stop far.
-    let excess: f64 = probe.iter().map(|&e| (e - limit).max(0.0) as f64).sum();
-    let total: f64 = probe.iter().map(|&e| e as f64).sum();
+    // Outliers carrying little of the error cannot pull a stop far; rim pixels already carry
+    // little weight.
+    let excess: f64 = probe
+        .iter()
+        .map(|&(e, w)| (w * (e - limit).max(0.0)) as f64)
+        .sum();
+    let total: f64 = probe.iter().map(|&(e, w)| (w * e) as f64).sum();
     if excess <= ROBUST_SHARE * total {
         return best;
     }
@@ -1085,37 +1421,46 @@ fn robust(best: Fit, pts: &[Pt]) -> Fit {
         return best;
     };
     let shade = f.gradient.shader();
-    let sse = pts.iter().map(|s| sq_dist(s.c, shade.at(s.p))).sum();
+    let sse = pts
+        .iter()
+        .map(|s| s.w as f64 * sq_dist(s.c, shade.at(s.p)))
+        .sum();
     Fit {
         sse,
         gradient: f.gradient,
     }
 }
 
-/// Linear axis along the principal direction of the least-squares color slope.
+/// Linear axis along the principal direction of the weighted least-squares color slope.
 fn linear_axis(pts: &[Pt]) -> Option<Geometry> {
-    let n = pts.len() as f64;
+    let mut n = 0f64;
     let (mut mx, mut my) = (0f64, 0f64);
     let mut mc = [0f64; 3];
-    for &Pt { p, c } in pts {
-        mx += p[0] as f64;
-        my += p[1] as f64;
+    for &Pt { p, c, w } in pts {
+        let w = w as f64;
+        n += w;
+        mx += w * p[0] as f64;
+        my += w * p[1] as f64;
         for k in 0..3 {
-            mc[k] += c[k] as f64;
+            mc[k] += w * c[k] as f64;
         }
+    }
+    if n <= 0.0 {
+        return None;
     }
     mx /= n;
     my /= n;
     mc = mc.map(|v| v / n);
     let (mut sxx, mut sxy, mut syy) = (0f64, 0f64, 0f64);
     let (mut sxc, mut syc) = ([0f64; 3], [0f64; 3]);
-    for &Pt { p, c } in pts {
+    for &Pt { p, c, w } in pts {
+        let w = w as f64;
         let (dx, dy) = (p[0] as f64 - mx, p[1] as f64 - my);
-        sxx += dx * dx;
-        sxy += dx * dy;
-        syy += dy * dy;
+        sxx += w * dx * dx;
+        sxy += w * dx * dy;
+        syy += w * dy * dy;
         for k in 0..3 {
-            let dc = c[k] as f64 - mc[k];
+            let dc = w * (c[k] as f64 - mc[k]);
             sxc[k] += dx * dc;
             syc[k] += dy * dc;
         }
@@ -1169,8 +1514,12 @@ fn top_eigenvector([a, b, c]: [f64; 3]) -> Option<[f64; 2]> {
 }
 
 /// Radial geometries centered on the brightest and darkest spots: the ellipse of the
-/// pixels nearest in color to the extreme, and a circle with the same center.
-fn radial_axes(pts: &[Pt]) -> Vec<Geometry> {
+/// pixels nearest in color to the extreme, and a circle with the same center. Spots and
+/// ellipses come from interior pixels when there are enough: an anti-aliased rim against a
+/// dark or bright neighbor would otherwise pose as the extreme.
+fn radial_axes(all: &[Pt]) -> Vec<Geometry> {
+    let interior: Vec<Pt> = all.iter().filter(|s| s.w >= RING_WEIGHT).copied().collect();
+    let pts = if interior.len() >= 16 { &interior } else { all };
     // Non-negative floats order like their bit patterns, and integers select faster.
     let lumas: Vec<u32> = pts
         .iter()
@@ -1226,7 +1575,7 @@ fn radial_axes(pts: &[Pt]) -> Vec<Geometry> {
             m[4] / m[0] - cx * cy,
             0.25 + m[5] / m[0] - cy * cy,
         ];
-        out.extend(radials([origin[0] + cx, origin[1] + cy], cov, pts));
+        out.extend(radials([origin[0] + cx, origin[1] + cy], cov, all));
     }
     out
 }
@@ -1250,8 +1599,9 @@ fn radial_from_slopes(px: &[u32], sm: &Samples, regions: &[u32], pts: &[Pt]) -> 
         axis[0] * c[0] as f64 + axis[1] * c[1] as f64 + axis[2] * c[2] as f64
     };
     // Interior slopes only: a neighbor across a region border would read the edge instead.
-    // Position, slope, and slope length.
-    let mut slopes: Vec<([f64; 2], [f64; 2], f64)> = Vec::new();
+    // Position, slope, slope length, and the pixel's weight squared: slopes beside a rim read
+    // its anti-aliasing.
+    let mut slopes: Vec<([f64; 2], [f64; 2], f64, f64)> = Vec::new();
     // Neighbor reads scatter across the image; a few hundred slopes pin the center well.
     for &i in px.iter().step_by(px.len().div_ceil(SLOPE_SAMPLES)) {
         let (x, y) = ((i % w as u32) as i64, (i / w as u32) as i64);
@@ -1269,7 +1619,8 @@ fn radial_from_slopes(px: &[u32], sm: &Samples, regions: &[u32], pts: &[Pt]) -> 
         ];
         let len2 = g[0] * g[0] + g[1] * g[1];
         if len2 > 0.25 * 0.25 {
-            slopes.push(([x as f64 + 0.5, y as f64 + 0.5], g, len2.sqrt()));
+            let w = sm.weight(i) as f64;
+            slopes.push(([x as f64 + 0.5, y as f64 + 0.5], g, len2.sqrt(), w * w));
         }
     }
     if slopes.len() < 16 {
@@ -1282,7 +1633,8 @@ fn radial_from_slopes(px: &[u32], sm: &Samples, regions: &[u32], pts: &[Pt]) -> 
         let inv = inverse_sym(shape);
         let mut m = [0f64; 3];
         let mut rhs = [0f64; 2];
-        for &(p, g, wgt) in &slopes {
+        for &(p, g, len, wt) in &slopes {
+            let wgt = len * wt;
             let d = [inv[0] * g[0] + inv[1] * g[1], inv[1] * g[0] + inv[2] * g[1]];
             // The line's normal is perp(d) / |d|; its square folds into one weight, unrooted.
             let k = wgt / (d[0] * d[0] + d[1] * d[1]).max(1e-24);
@@ -1307,14 +1659,14 @@ fn radial_from_slopes(px: &[u32], sm: &Samples, regions: &[u32], pts: &[Pt]) -> 
         center = Some(c);
         // A from directions: (A q) × g = 0 is linear in (a, b, d).
         let mut n3 = [[0f64; 3]; 3];
-        for &(p, g, len) in &slopes {
+        for &(p, g, len, wt) in &slopes {
             let q = [p[0] - c[0], p[1] - c[1]];
             // Each row is normalized by |q| |g|; its square scales the outer product, unrooted.
             let s2 = (q[0] * q[0] + q[1] * q[1]) * (len * len);
             if s2 < 1e-18 {
                 continue;
             }
-            let k = 1.0 / s2;
+            let k = wt / s2;
             let r = [q[0] * g[1], q[1] * g[1] - q[0] * g[0], -q[1] * g[0]];
             for a in 0..3 {
                 for b in a..3 {
@@ -1346,22 +1698,23 @@ fn mirror(m: &mut [[f64; 3]; 3]) {
     m[2][1] = m[1][2];
 }
 
-/// Principal axis of the pixels' colors (unit length).
+/// Principal axis of the pixels' weighted colors (unit length).
 fn color_axis(pts: &[Pt]) -> [f64; 3] {
-    let n = pts.len() as f64;
+    let mut n = 0f64;
     let mut mean = [0f64; 3];
-    for &Pt { c, .. } in pts {
+    for &Pt { c, w, .. } in pts {
+        n += w as f64;
         for k in 0..3 {
-            mean[k] += c[k] as f64;
+            mean[k] += w as f64 * c[k] as f64;
         }
     }
-    let mean = mean.map(|v| v / n);
+    let mean = mean.map(|v| v / n.max(1e-9));
     let mut cov = [[0f64; 3]; 3];
-    for &Pt { c, .. } in pts {
+    for &Pt { c, w, .. } in pts {
         let d = [0, 1, 2].map(|k| c[k] as f64 - mean[k]);
         for a in 0..3 {
             for b in a..3 {
-                cov[a][b] += d[a] * d[b];
+                cov[a][b] += w as f64 * d[a] * d[b];
             }
         }
     }
@@ -1513,11 +1866,21 @@ impl std::ops::Sub for Moments {
 }
 
 /// Fits piecewise-linear stops along `g` over the pixels' parameter range, choosing 2 up to
-/// `max_stops` stops, with optional per-pixel weights. The error is the weighted one.
+/// `max_stops` stops, with optional extra per-pixel weights on top of the points' own. The
+/// error is the weighted one.
 fn profile(g: Geometry, pts: &[Pt], max_stops: usize, wts: Option<&[f32]>) -> Option<Fit> {
     Spread::new(g, pts)?
         .binned(pts, wts, sum_cc(pts, wts))
         .stops(max_stops)
+}
+
+/// Weighted squared error of `pts` about their weighted mean color.
+fn mean_sse(pts: &[Pt]) -> f64 {
+    let mut m = Moments::default();
+    for s in pts {
+        m.add(s.c, 0.0, s.w as f64);
+    }
+    sum_cc(pts, None) - m.c.iter().map(|c| c * c).sum::<f64>() / m.n.max(1e-9)
 }
 
 /// Weighted sum of squared color channels: the part of every stop solve's error that does not
@@ -1525,7 +1888,7 @@ fn profile(g: Geometry, pts: &[Pt], max_stops: usize, wts: Option<&[f32]>) -> Op
 fn sum_cc(pts: &[Pt], wts: Option<&[f32]>) -> f64 {
     let mut total = 0f64;
     for (i, s) in pts.iter().enumerate() {
-        let w = wts.map_or(1.0, |w| w[i] as f64);
+        let w = s.w as f64 * wts.map_or(1.0, |w| w[i] as f64);
         for &ck in &s.c {
             let ck = ck as f64;
             total += w * ck * ck;
@@ -1534,9 +1897,9 @@ fn sum_cc(pts: &[Pt], wts: Option<&[f32]>) -> f64 {
     total
 }
 
-/// Ridge that keeps empty spans of a stop solve continuous.
-fn ridge(n: usize) -> f64 {
-    1e-6 * n as f64 + 1e-9
+/// Ridge that keeps empty spans of a stop solve continuous, for a total pixel weight `n`.
+fn ridge(n: f64) -> f64 {
+    1e-6 * n + 1e-9
 }
 
 /// The pixels' parameters along a geometry, and the span `lo..lo + range` its stops cover.
@@ -1589,13 +1952,14 @@ impl Spread {
     fn line_sse(&self, pts: &[Pt], base: Moments, total_cc: f64) -> Option<f64> {
         let mut sum = base;
         for (s, u) in pts.iter().zip(self.us()) {
-            sum.u += u;
-            sum.uu += u * u;
+            let wu = s.w as f64 * u;
+            sum.u += wu;
+            sum.uu += wu * u;
             for k in 0..3 {
-                sum.uc[k] += u * s.c[k] as f64;
+                sum.uc[k] += wu * s.c[k] as f64;
             }
         }
-        let sse = Normal::new(&[0, BINS], |_, _| sum, ridge(pts.len())).sse(total_cc)?;
+        let sse = Normal::new(&[0, BINS], |_, _| sum, ridge(base.n)).sse(total_cc)?;
         Some(sse.max(0.0))
     }
 
@@ -1606,12 +1970,12 @@ impl Spread {
         match wts {
             Some(wts) => {
                 for ((s, u), &w) in pts.iter().zip(self.us()).zip(wts) {
-                    bins[bin(u)].add(s.c, u, w as f64);
+                    bins[bin(u)].add(s.c, u, (s.w * w) as f64);
                 }
             }
             None => {
                 for (s, u) in pts.iter().zip(self.us()) {
-                    bins[bin(u)].add(s.c, u, 1.0);
+                    bins[bin(u)].add(s.c, u, s.w as f64);
                 }
             }
         }
@@ -1625,7 +1989,7 @@ impl Spread {
             range: self.range,
             prefix,
             total_cc,
-            ridge: ridge(pts.len()),
+            ridge: ridge(prefix[BINS].n),
         }
     }
 }
@@ -1697,7 +2061,12 @@ impl Binned {
                     }
                 }
             }
-            if s >= STOP_GAIN * best {
+            let gain = if best_knots.len() >= COMPACT_STOPS {
+                EXTRA_STOP_GAIN
+            } else {
+                STOP_GAIN
+            };
+            if s >= gain * best || best - s < STOP_MIN * self.prefix[BINS].n {
                 break;
             }
             best = s;
@@ -1774,7 +2143,8 @@ impl Normal {
     /// divisions, and no colors are solved for. `None` for a singular system.
     fn sse(&self, total_cc: f64) -> Option<f64> {
         let (diag, off, rhs) = (&self.diag, &self.off, &self.rhs);
-        let mut f = [1.0, diag[0], 0.0, 0.0, 0.0];
+        let mut f = [0f64; MAX_STOPS + 1];
+        (f[0], f[1]) = (1.0, diag[0]);
         // Forward-substituted right-hand sides, scaled by `f[j]`.
         let mut z = rhs[0];
         let mut sse = total_cc;
@@ -1845,10 +2215,14 @@ mod tests {
     fn fit_all(r: &Raster) -> Fit {
         let px: Vec<u32> = (0..(r.width * r.height) as u32).collect();
         let region = vec![0u32; px.len()];
+        let weight = vec![1f32; px.len()];
+        let crust = vec![false; px.len()];
         let sm = Samples {
             w: r.width,
             rgb: &r.rgb,
             region: &region,
+            weight: &weight,
+            crust: &crust,
         };
         fit(&px, &points(&px, &sm), &sm, &[0]).expect("fit")
     }
@@ -1909,9 +2283,14 @@ mod tests {
             }
         };
         let labels: Vec<u16> = (0..w * h).map(key).collect();
-        let (region, regions) = crate::segment::components(&labels, w, h);
-        // Palette entry per label: the mean color of its pixels.
-        let mut sums = vec![[0f64; 4]; 2 * levels as usize];
+        segmented(r, &labels)
+    }
+
+    /// Connected regions of per-pixel labels, with each label's mean color as its palette entry.
+    fn segmented(r: &Raster, labels: &[u16]) -> (Segmentation, Vec<[u8; 3]>) {
+        let (w, h) = (r.width, r.height);
+        let (region, regions) = crate::segment::components(labels, w, h);
+        let mut sums = vec![[0f64; 4]; *labels.iter().max().expect("labels") as usize + 1];
         for (i, &l) in labels.iter().enumerate() {
             let s = &mut sums[l as usize];
             for (acc, &v) in s.iter_mut().zip(&r.rgb[i]) {
@@ -1949,22 +2328,119 @@ mod tests {
         ));
     }
 
+    /// Coverage of pixel `(x, y)` by the disk at `c` with radius `rad`, its edge blended
+    /// over `soft` pixels.
+    fn coverage(x: usize, y: usize, c: [f32; 2], rad: f32, soft: f32) -> f32 {
+        let d = (x as f32 + 0.5 - c[0]).hypot(y as f32 + 0.5 - c[1]);
+        ((rad - d) / soft + 0.5).clamp(0.0, 1.0)
+    }
+
+    #[test]
+    fn ramp_bands_behind_contrasting_rims_merge() {
+        // A dense palette slices a gentle ramp inside an anti-aliased disk on a dark backdrop
+        // into thin, nearly flat bands; their rims on the backdrop must not keep them apart.
+        let (w, h, c, rad) = (140, 140, [70.0, 70.0], 60.0);
+        let back = [40.0, 10.0, 70.0];
+        let ramp = |y: f32| [120.0 + 0.6 * y, 200.0, 220.0 - 0.3 * y];
+        let r = raster(w, h, |x, y| {
+            let a = coverage(x as usize, y as usize, c, rad, 1.0);
+            mix(back, ramp(y), a)
+        });
+        let labels: Vec<u16> = (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                if coverage(x, y, c, rad, 1.0) < 0.5 {
+                    0
+                } else {
+                    1 + (y / 10) as u16
+                }
+            })
+            .collect();
+        let (mut seg, palette) = segmented(&r, &labels);
+        assert!(seg.regions.len() >= 10);
+        let fills = apply(&mut seg, &palette, &r, &r);
+        let disk = seg.region[70 * w + 70];
+        for y in [20, 45, 95, 120] {
+            assert_eq!(seg.region[y * w + 70], disk, "band at y {y} joins the disk");
+        }
+        assert!(fills[disk as usize].is_some());
+        assert_ne!(seg.region[2 * w + 2], disk);
+    }
+
+    #[test]
+    fn flat_shape_with_contrasting_rim_stays_flat() {
+        // A flat white disk on purple, its edge resampled over three pixels: that crust alone
+        // must not fake a radial.
+        let (w, c, rad) = (120, [60.0, 60.0], 40.0);
+        let (white, purple) = ([255.0; 3], [199.0, 62.0, 219.0]);
+        let r = raster(w, w, |x, y| {
+            mix(purple, white, coverage(x as usize, y as usize, c, rad, 3.0))
+        });
+        let labels: Vec<u16> = (0..w * w)
+            .map(|i| u16::from(coverage(i % w, i / w, c, rad, 3.0) >= 0.5))
+            .collect();
+        let (mut seg, palette) = segmented(&r, &labels);
+        let fills = apply(&mut seg, &palette, &r, &r);
+        assert!(fills.iter().all(Option::is_none), "{fills:?}");
+    }
+
+    #[test]
+    fn crisp_low_contrast_mark_survives_inside_a_gradient() {
+        // A slightly lighter mark on a green ramp, its edge spread over two pixels: each crack
+        // steps little, yet the edge completes far faster than the ramp around it.
+        let (w, h) = (120, 90);
+        let ramp = |y: f32| [96.0 - 0.9 * y, 206.0 - 0.06 * y, 0.0];
+        let mark = |x: f32, y: f32| {
+            // Distance inside the mark's box, clamped to the two-pixel edge.
+            let d = (x - 45.0).min(75.0 - x).min(y - 30.0).min(60.0 - y);
+            ((d + 1.0) / 3.0).clamp(0.0, 1.0)
+        };
+        let r = raster(w, h, |x, y| {
+            let base = ramp(y);
+            let lit = [base[0] + 7.0, base[1] + 12.0, 0.0];
+            mix(base, lit, mark(x, y))
+        });
+        let labels: Vec<u16> = (0..w * h)
+            .map(|i| {
+                let (x, y) = ((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
+                if mark(x, y) >= 0.5 {
+                    0
+                } else {
+                    1 + (y / 10.0) as u16
+                }
+            })
+            .collect();
+        let (mut seg, palette) = segmented(&r, &labels);
+        let fills = apply(&mut seg, &palette, &r, &r);
+        assert!(fills[seg.region[10 * w + 60] as usize].is_some());
+        let inside = seg.region[45 * w + 60];
+        for (x, y) in [(60, 10), (60, 80), (20, 45), (100, 45)] {
+            assert_ne!(
+                seg.region[y * w + x],
+                inside,
+                "ramp at ({x}, {y}) stays off the mark"
+            );
+        }
+    }
+
     #[test]
     fn grain_relaxes_only_faint_band_links() {
         // 100 pixels with a grain floor of 80 per pixel. The pair fit leaves 90% of the flat
         // excess: too little gain for a clear step, enough when that excess is a sliver of grain.
         let n = 100.0;
         let pair = |signal: f64| Gathered {
-            px: vec![0; 100],
+            px: Vec::new(),
+            pts: Vec::new(),
             flat: n * (80.0 + signal),
             floor: n * 80.0,
+            n,
         };
         let faint = pair(10.0);
         assert!(!faint.beats(faint.floor + 0.9 * n * 10.0, PAIR_RATIO));
-        assert!(faint.links(faint.floor + 0.9 * n * 10.0));
+        assert!(faint.relaxed(faint.floor + 0.9 * n * 10.0, PAIR_RATIO));
         let clear = pair(200.0);
-        assert!(!clear.links(clear.floor + 0.9 * n * 200.0));
-        assert!(clear.links(clear.floor + 0.5 * n * 200.0));
+        assert!(!clear.relaxed(clear.floor + 0.9 * n * 200.0, PAIR_RATIO));
+        assert!(clear.relaxed(clear.floor + 0.5 * n * 200.0, PAIR_RATIO));
     }
 
     #[test]
@@ -1976,10 +2452,14 @@ mod tests {
         let r = raster(100, 60, |x, y| if blob(x, y) { [255; 3] } else { ramp(x) });
         let px: Vec<u32> = (0..6000).collect();
         let region = vec![0u32; px.len()];
+        let weight = vec![1f32; px.len()];
+        let crust = vec![false; px.len()];
         let sm = Samples {
             w: 100,
             rgb: &r.rgb,
             region: &region,
+            weight: &weight,
+            crust: &crust,
         };
         let pts = points(&px, &sm);
         let plain = fit(&px, &pts, &sm, &[0]).expect("fit");
@@ -2094,6 +2574,7 @@ mod tests {
                 Pt {
                     p,
                     c: c.map(|v| v + noise()),
+                    w: 1.0,
                 }
             })
             .collect()
