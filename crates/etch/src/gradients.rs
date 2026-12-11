@@ -27,15 +27,40 @@ use crate::segment::{NONE, Region, Segmentation};
 pub enum Geometry {
     /// `t` runs from 0 at `from` to 1 at `to`, constant across the perpendicular.
     Linear { from: P, to: P },
-    /// `t` is the elliptical radius: 1 on `center + u * axes[0] + v * axes[1]` with
-    /// `u² + v² = 1`.
-    Radial { center: P, axes: [P; 2] },
+    /// `t` is 1 on the ellipse `center + u * axes[0] + v * axes[1]` with `u² + v² = 1`, and 0
+    /// at `focus`, given in those `(u, v)` coordinates with `|focus| <= MAX_FOCUS`. Between, as
+    /// in SVG's `fx`/`fy`, the level set of `t` is the circle of radius `t` about
+    /// `(1 - t) * focus`; a zero focus makes `t` the elliptical radius.
+    Radial { center: P, axes: [P; 2], focus: P },
 }
 
 impl Geometry {
     /// Unclamped gradient parameter at `p`.
     pub fn t(&self, p: P) -> f32 {
         Param::new(*self).at(p)
+    }
+
+    /// The geometry whose `t` is this one's divided by `s`: a linear axis stretches from its
+    /// start, a radial scales about its focal point, which keeps `focus` in place.
+    fn scaled(self, s: f32) -> Self {
+        match self {
+            Geometry::Linear { from, to } => Geometry::Linear {
+                from,
+                to: [0, 1].map(|k| from[k] + (to[k] - from[k]) * s),
+            },
+            Geometry::Radial {
+                center,
+                axes: [a, b],
+                focus,
+            } => {
+                let f = [0, 1].map(|k| center[k] + focus[0] * a[k] + focus[1] * b[k]);
+                Geometry::Radial {
+                    center: [0, 1].map(|k| f[k] + (center[k] - f[k]) * s),
+                    axes: [a, b].map(|v| v.map(|x| x * s)),
+                    focus,
+                }
+            }
+        }
     }
 }
 
@@ -47,7 +72,15 @@ struct Param {
     /// Linear: the first row maps to `t`. Radial: the rows map to ellipse coordinates `(u, v)`
     /// and `t` is their length.
     rows: [P; 2],
-    radial: bool,
+    shape: Shape,
+}
+
+#[derive(Clone, Copy)]
+enum Shape {
+    Linear,
+    Radial,
+    /// The focus and `1 - |focus|²`.
+    Focal(P, f32),
 }
 
 impl Param {
@@ -59,12 +92,13 @@ impl Param {
                 Self {
                     origin: from,
                     rows: [[d[0] * inv, d[1] * inv], [0.0; 2]],
-                    radial: false,
+                    shape: Shape::Linear,
                 }
             }
             Geometry::Radial {
                 center,
                 axes: [a, b],
+                focus,
             } => {
                 let det = a[0] * b[1] - a[1] * b[0];
                 // A degenerate ellipse puts every pixel at its center.
@@ -72,7 +106,11 @@ impl Param {
                 Self {
                     origin: center,
                     rows: [[b[1] * inv, -b[0] * inv], [-a[1] * inv, a[0] * inv]],
-                    radial: true,
+                    shape: if focus == [0.0; 2] {
+                        Shape::Radial
+                    } else {
+                        Shape::Focal(focus, 1.0 - (focus[0] * focus[0] + focus[1] * focus[1]))
+                    },
                 }
             }
         }
@@ -81,12 +119,21 @@ impl Param {
     fn at(&self, p: P) -> f32 {
         let q = [p[0] - self.origin[0], p[1] - self.origin[1]];
         let u = q[0] * self.rows[0][0] + q[1] * self.rows[0][1];
-        if !self.radial {
-            return u;
+        let v = || q[0] * self.rows[1][0] + q[1] * self.rows[1][1];
+        match self.shape {
+            Shape::Linear => u,
+            // Pixel-scale coordinates cannot overflow, so no `hypot` library call is needed.
+            Shape::Radial => {
+                let v = v();
+                (u * u + v * v).sqrt()
+            }
+            // The larger root of |a + t f| = t, with `a` the offset from the focus.
+            Shape::Focal(f, k) => {
+                let a = [u - f[0], v() - f[1]];
+                let af = a[0] * f[0] + a[1] * f[1];
+                (af + (af * af + k * (a[0] * a[0] + a[1] * a[1])).max(0.0).sqrt()) / k
+            }
         }
-        let v = q[0] * self.rows[1][0] + q[1] * self.rows[1][1];
-        // Pixel-scale coordinates cannot overflow, so no `hypot` library call is needed.
-        (u * u + v * v).sqrt()
     }
 }
 
@@ -112,24 +159,35 @@ pub struct Gradient {
 }
 
 impl Gradient {
-    /// Color at a parameter, padded beyond the end stops as SVG does.
+    /// Color at a parameter, padded beyond the end stops as SVG does. Offsets read as SVG and
+    /// Canvas render them: clamped to 0..=1 and to at least the offset before.
     pub fn color_at_t(&self, t: f32) -> [f32; 3] {
         let s = &self.stops;
-        if t <= s[0].offset {
+        let mut lo = s[0].offset.clamp(0.0, 1.0);
+        if t <= lo {
             return s[0].color;
         }
         for pair in s.windows(2) {
             let (a, b) = (pair[0], pair[1]);
-            if t <= b.offset {
-                let f = if b.offset > a.offset {
-                    (t - a.offset) / (b.offset - a.offset)
-                } else {
-                    1.0
-                };
+            let hi = b.offset.max(lo).min(1.0);
+            if t <= hi {
+                let f = if hi > lo { (t - lo) / (hi - lo) } else { 1.0 };
                 return [0, 1, 2].map(|k| a.color[k] + (b.color[k] - a.color[k]) * f);
             }
+            lo = hi;
         }
         s[s.len() - 1].color
+    }
+
+    /// Whether every offset is finite, within 0..=1 and no lower than the one before, so SVG
+    /// and Canvas render the stops as written.
+    pub fn offsets_valid(&self) -> bool {
+        let mut lo = 0.0;
+        self.stops.iter().all(|s| {
+            let ok = s.offset.is_finite() && (lo..=1.0).contains(&s.offset);
+            lo = s.offset;
+            ok
+        })
     }
 
     pub fn color_at(&self, p: P) -> [f32; 3] {
@@ -240,6 +298,9 @@ const GRAIN_SIGNAL: f64 = 0.5;
 /// A merged group's gradient must cut the squared error of its flat bands by this factor,
 /// unless it fits every member within `MERGE_BUDGET`.
 const GROUP_RATIO: f64 = 0.5;
+/// The cut of the flat error above the grain that a merge only tuning explains must make, as
+/// tuning searches for a geometry that beats the bands.
+const TUNED_RATIO: f64 = 0.2;
 /// Fits one linked group may spend on splitting before its remaining parts stay flat.
 const GROUP_FITS: usize = 24;
 /// Fits a group's core search runs before the group splits.
@@ -268,6 +329,34 @@ const SINGLE_RATIO: f64 = 0.7;
 const SINGLE_GAIN: f64 = 6.0;
 /// Minimum perceptual span of an accepted gradient's stops.
 const MIN_SPAN: f32 = 0.05;
+/// Geometry tuning. A fit whose error stays `TUNE_MIN` per unit weight (sRGB², summed) above
+/// the noise floor tunes its best linear and radial geometries on at most `TUNE_SAMPLES` of its
+/// points, scored by the error of a step profile over bins `TUNE_BIN` wide, within a budget of
+/// evaluations per search; a focus also starts from circles fit to `CIRCLE_SLICES` color
+/// slices. Pairs and single regions with fewer than `TUNE_AREA` pixels skip it, as does a
+/// single region whose fit misses its upgrade ratio by more than `TUNE_NEAR` times.
+const TUNE_MIN: f64 = 1.5;
+const TUNE_NEAR: f64 = 1.3;
+const TUNE_SAMPLES: usize = 512;
+const TUNE_BIN: usize = 2;
+const CIRCLE_SLICES: usize = 8;
+const TUNE_AREA: usize = 256;
+const ANGLE_EVALS: usize = 12;
+const CENTER_EVALS: usize = 18;
+const SHAPE_EVALS: usize = 14;
+const FOCUS_EVALS: usize = 20;
+/// A tuned radial's semi-axes stay within `MAX_RADIUS` times its pixels' bounding diagonal
+/// (larger ones only mimic a linear ramp) and within `MAX_ASPECT` of each other. Its focus
+/// stays within `MAX_FOCUS` of the center, in unit ellipse coordinates.
+const MAX_RADIUS: f32 = 4.0;
+const MAX_ASPECT: f64 = 20.0;
+const MAX_FOCUS: f32 = 0.9;
+/// A richer geometry replaces a simpler one only when it cuts the error to `RADIAL_RATIO`
+/// (concentric over linear) or `FOCAL_RATIO` (focal over either) and by `PREFER_GAIN` per
+/// unit weight.
+const RADIAL_RATIO: f64 = 0.85;
+const FOCAL_RATIO: f64 = 0.8;
+const PREFER_GAIN: f64 = 1.5;
 
 /// Pixel indices of each region, as offsets into one flat list.
 struct Members {
@@ -353,16 +442,59 @@ pub fn apply(
 
     // Stage 1: soft borders whose two sides share one gradient link up; linked groups merge.
     let candidates = soft_links(seg, palette, filtered, &crisp);
-    let checked: Vec<Option<Link>> = par::map_range(candidates.len(), |k| {
+    let link = |(a, b): (u32, u32), t: &[Tally]| {
+        let both = t[0] + t[1];
+        (a, b, ((both.fit - both.flat) / both.n) as f32)
+    };
+    // A failed pair big enough to matter keeps its samples and fit for a retry.
+    type Retry = Box<(Gathered, Untuned)>;
+    let checked: Vec<Result<Link, Option<Retry>>> = par::map_range(candidates.len(), |k| {
         let (a, b, _) = candidates[k];
         let pair = [a.min(b), a.max(b)];
         let g = ctx.gather(&pair, PAIR_SAMPLES);
-        let f = fit_with(&g.px, &g.pts, &sm, &pair, PAIR_TOP, PAIR_STOPS)?;
-        let t = ctx.tally(&g, &pair, &f.gradient);
-        let both = t[0] + t[1];
-        explains(&g, &f, &t, PAIR_RATIO).then(|| (a, b, ((both.fit - both.flat) / both.n) as f32))
+        let Some(untuned) = fit_with(&g.px, &g.pts, &sm, &pair, PAIR_TOP, PAIR_STOPS) else {
+            return Err(None);
+        };
+        let t = ctx.tally(&g, &pair, &untuned.fit.gradient);
+        if explains(&g, &untuned.fit, &t, PAIR_RATIO) {
+            Ok(link((a, b), &t))
+        } else {
+            Err((g.px.len() >= TUNE_AREA).then(|| Box::new((g, untuned))))
+        }
     });
-    let links: Vec<Link> = checked.into_iter().flatten().collect();
+    let mut links: Vec<Link> = checked
+        .iter()
+        .filter_map(|c| c.as_ref().ok().copied())
+        .collect();
+    // A curved ramp can fail on the untuned geometries, so failed pairs retry with tuning, unless
+    // passing links already join their sides. Tuning finds some geometry that beats nearly any
+    // pair by a ratio, so a tuned link must pass the stricter `tuned_explains`.
+    let mut uf: Vec<u32> = (0..seg.regions.len() as u32).collect();
+    for l in &links {
+        let (ra, rb) = (find(&mut uf, l.0), find(&mut uf, l.1));
+        uf[ra.max(rb) as usize] = ra.min(rb);
+    }
+    let retries: Vec<(Link, &Gathered, &Untuned)> = candidates
+        .iter()
+        .zip(&checked)
+        .filter_map(|(&c, r)| match r {
+            Err(Some(retry)) if find(&mut uf, c.0) != find(&mut uf, c.1) => {
+                Some((c, &retry.0, &retry.1))
+            }
+            _ => None,
+        })
+        .collect();
+    links.extend(
+        par::map_range(retries.len(), |k| {
+            let ((a, b, _), g, untuned) = retries[k];
+            let pair = [a.min(b), a.max(b)];
+            let f = untuned.clone().tuned(g);
+            let t = ctx.tally(g, &pair, &f.gradient);
+            tuned_explains(g, &f, &t).then(|| link((a, b), &t))
+        })
+        .into_iter()
+        .flatten(),
+    );
     let groups = linked_groups(seg.regions.len(), &links);
     // Soft borders that failed their pair check still guide a merged part to unlinked regions:
     // a band whose own pair fit drowns in a neighbor's outliers can join a gradient that
@@ -399,8 +531,11 @@ pub fn apply(
     let mut owner: Vec<u32> = (0..seg.regions.len() as u32).collect();
     let mut claimed = vec![false; seg.regions.len()];
     let mut fills: Vec<Option<Gradient>> = vec![None; seg.regions.len()];
-    for (group, gradient) in settled.into_iter().flatten() {
-        // Groups settle in parallel, so two may take the same unlinked region; the first keeps it.
+    let mut settled: Vec<(Vec<u32>, Gradient)> = settled.into_iter().flatten().collect();
+    settled.sort_by_key(|(group, _)| std::cmp::Reverse(ctx.mass(group)));
+    for (group, gradient) in settled {
+        // Groups settle in parallel, so two may take the same unlinked region; the heaviest
+        // keeps it, so a body's gradient outranks a small highlight's.
         let group: Vec<u32> = group
             .into_iter()
             .filter(|&r| !std::mem::replace(&mut claimed[r as usize], true))
@@ -446,7 +581,12 @@ pub fn apply(
         if g.flat - g.floor.min(g.flat) < SINGLE_GAIN * g.n {
             return None;
         }
-        let first = fit(&g.px, &g.pts, &sm, &[r as u32])?;
+        let untuned = fit(&g.px, &g.pts, &sm, &[r as u32])?;
+        let first = if seg.regions[r].area as usize >= TUNE_AREA {
+            untuned.tuned_near(&g, SINGLE_RATIO)
+        } else {
+            untuned.fit
+        };
         (g.beats(first.sse, SINGLE_RATIO)
             && g.flat - first.sse >= SINGLE_GAIN * g.n
             && first.gradient.span() >= MIN_SPAN)
@@ -982,11 +1122,23 @@ fn components(
 /// fill already misses on its rim. The second catches bands too faint for a ratio to show, as
 /// when a dense palette slices a ramp into nearly flat steps.
 fn explains(g: &Gathered, f: &Fit, t: &[Tally], ratio: f64) -> bool {
+    g.relaxed(f.sse, ratio) || within_budget(t)
+}
+
+/// `explains` for a fit that needed tuning, which finds some geometry beating nearly any set
+/// of bands by a modest ratio: it must fit every member within budget, or cut the flat error
+/// above the grain by the much stricter `TUNED_RATIO` and leave at most `EXPLAINED` per unit
+/// weight.
+fn tuned_explains(g: &Gathered, f: &Fit, t: &[Tally]) -> bool {
+    within_budget(t) || (g.beats(f.sse, TUNED_RATIO) && f.sse - g.floor <= EXPLAINED * g.n)
+}
+
+/// The budget half of `explains`.
+fn within_budget(t: &[Tally]) -> bool {
     let sum = t.iter().fold(Tally::default(), |s, &v| s + v);
-    g.relaxed(f.sse, ratio)
-        || (sum.fit <= sum.flat
-            && t.iter()
-                .all(|t| t.n > 0.0 && (t.fit - t.floor - t.crust) / t.n <= MERGE_BUDGET))
+    sum.fit <= sum.flat
+        && t.iter()
+            .all(|t| t.n > 0.0 && (t.fit - t.floor - t.crust) / t.n <= MERGE_BUDGET)
 }
 
 /// Fits a linked group and merges it when one gradient explains its bands. Otherwise a robust
@@ -1017,11 +1169,24 @@ fn settle(
         } else {
             ctx.gather(&core, SAMPLES)
         };
-        let Some(f) = fit(&g.px, &g.pts, ctx.sm, &core) else {
+        let Some(u) = fit(&g.px, &g.pts, ctx.sm, &core) else {
             break;
         };
+        let plain = explains(
+            &g,
+            &u.fit,
+            &ctx.tally(&g, &core, &u.fit.gradient),
+            GROUP_RATIO,
+        );
+        // Refining a group already explained chases noise where the grain drowns its signal.
+        let f = if plain && g.flat - g.floor < GRAIN_SIGNAL * g.floor {
+            u.fit.clone()
+        } else {
+            u.tuned(&g)
+        };
         let tt = ctx.tally(&g, &core, &f.gradient);
-        if explains(&g, &f, &tt, GROUP_RATIO) {
+        // As with pairs, a group explained only once tuned must pass `tuned_explains`.
+        if explains(&g, &f, &tt, GROUP_RATIO) && (plain || tuned_explains(&g, &f, &tt)) {
             let mut f = robust(f, &g.pts);
             if let Some((pruned, pf)) = prune(&core, &f, &g, &regions, &links, ctx) {
                 (core, f) = (pruned, pf);
@@ -1031,6 +1196,7 @@ fn settle(
             }
             grow(&mut core, &mut f, &links, taken, ctx);
             let mut group = core.clone();
+
             // The largest member first: it keeps its id and lends its label to the union.
             group.sort_by_key(|&r| std::cmp::Reverse(ctx.members.of(r).len()));
             out.push((group, f.gradient));
@@ -1134,7 +1300,8 @@ fn prune(
         return None;
     }
     let g = ctx.gather(&next, SAMPLES);
-    let refit = fit(&g.px, &g.pts, ctx.sm, &next)?;
+    let refit = fit(&g.px, &g.pts, ctx.sm, &next)?.tuned(&g);
+
     explains(
         &g,
         &refit,
@@ -1191,6 +1358,12 @@ fn grow(core: &mut Vec<u32>, f: &mut Fit, links: &[Link], taken: &mut Vec<u32>, 
         else {
             break;
         };
+        // A core widens by bands and pads; a heavier neighbor is another body, which a small
+        // highlight must not swallow.
+        if ctx.mass(&[next]) > ctx.mass(core) {
+            rejected.push(next);
+            continue;
+        }
         let own = ctx.members.of(next);
         let (mut near, mut flat) = (0f64, 0f64);
         let shade = f.gradient.shader();
@@ -1206,7 +1379,14 @@ fn grow(core: &mut Vec<u32>, f: &mut Fit, links: &[Link], taken: &mut Vec<u32>, 
         let mut union = core.clone();
         union.insert(union.partition_point(|&r| r < next), next);
         let g = ctx.gather(&union, SAMPLES);
-        let Some(joined) = restop(f.gradient.geometry, &g.pts) else {
+        // The geometry re-tuned on the union, when its stops fit the union better.
+        let kept = restop(f.gradient.geometry, &g.pts);
+        let tuned = restop(retuned(f.gradient.geometry, &g.pts), &g.pts);
+        let joined = match (kept, tuned) {
+            (Some(k), Some(t)) => Some(if t.sse < k.sse { t } else { k }),
+            (k, t) => k.or(t),
+        };
+        let Some(joined) = joined else {
             rejected.push(next);
             misses += 1;
             continue;
@@ -1297,8 +1477,8 @@ struct Pt {
 }
 
 /// Best linear or radial gradient through the pixels `px` (with their `points`) of the sorted
-/// `regions`. Its error is weighted by the points' weights.
-fn fit(px: &[u32], pts: &[Pt], sm: &Samples, regions: &[u32]) -> Option<Fit> {
+/// `regions`, before any geometry tuning. Its error is weighted by the points' weights.
+fn fit(px: &[u32], pts: &[Pt], sm: &Samples, regions: &[u32]) -> Option<Untuned> {
     fit_with(px, pts, sm, regions, FIT_TOP, MAX_STOPS)
 }
 
@@ -1309,12 +1489,21 @@ fn fit_with(
     regions: &[u32],
     top: usize,
     max_stops: usize,
-) -> Option<Fit> {
+) -> Option<Untuned> {
     if px.len() < 8 {
         return None;
     }
     let mut cands: Vec<Geometry> = linear_axis(pts).into_iter().collect();
-    cands.extend(radial_axes(pts));
+    let around = radial_axes(pts);
+    let mut spots: Vec<P> = Vec::with_capacity(2);
+    for g in &around {
+        if let Geometry::Radial { center, .. } = *g
+            && !spots.contains(&center)
+        {
+            spots.push(center);
+        }
+    }
+    cands.extend(around);
     cands.extend(radial_from_slopes(px, sm, regions, pts));
     // Two-stop fits rank the geometries; the best `top` get the full stop search.
     let cc = sum_cc(pts, None);
@@ -1331,12 +1520,527 @@ fn fit_with(
     .flatten()
     .collect();
     ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
-    each(big, ranked.len().min(top), |k| {
+    let fit = each(big, ranked.len().min(top), |k| {
         ranked[k].1.binned(pts, None, cc).stops(max_stops)
     })
     .into_iter()
     .flatten()
-    .min_by(|a, b| a.sse.total_cmp(&b.sse))
+    .min_by(|a, b| a.sse.total_cmp(&b.sse))?;
+    // The fit's own geometry seeds its kind; the best-ranked candidate seeds the other.
+    let seed = |radial: bool| {
+        std::iter::once(fit.gradient.geometry)
+            .chain(ranked.iter().map(|(_, s)| s.geometry))
+            .find(|g| matches!(g, Geometry::Radial { .. }) == radial)
+    };
+    Some(Untuned {
+        seeds: [seed(false), seed(true)],
+        spots,
+        fit,
+        max_stops,
+    })
+}
+
+/// A fit over the untuned candidate geometries, with the best linear and radial among them
+/// to seed tuning, the brightest and darkest spots to seed a focus, and its stop cap.
+#[derive(Clone)]
+struct Untuned {
+    fit: Fit,
+    seeds: [Option<Geometry>; 2],
+    spots: Vec<P>,
+    max_stops: usize,
+}
+
+impl Untuned {
+    /// The fit, tuned when it comes near cutting `g`'s flat error by `ratio`: tuning refines a
+    /// gradient that explains its pixels, but cannot rescue one far from it.
+    fn tuned_near(self, g: &Gathered, ratio: f64) -> Fit {
+        if g.relaxed(self.fit.sse, (TUNE_NEAR * ratio).min(1.0)) {
+            self.tuned(g)
+        } else {
+            self.fit
+        }
+    }
+
+    /// The fit over `g`'s samples, with its geometry tuned when it misses them by `TUNE_MIN`
+    /// per unit weight above the noise floor. Both seeds tune on an even subsample, and the
+    /// simplest geometry no richer one clearly beats there wins: linear, then concentric, then
+    /// focal. It replaces the fit only when its full stop search does better.
+    fn tuned(self, g: &Gathered) -> Fit {
+        let Self {
+            fit: best,
+            seeds: [linear, radial],
+            spots,
+            max_stops,
+        } = self;
+        if best.sse - g.floor < TUNE_MIN * g.n {
+            return best;
+        }
+        let (pts, floor) = (&g.pts[..], g.floor / g.n);
+        let tuner = Tuner::new(pts);
+        let error = |g: Geometry| {
+            let e = tuner.score(g);
+            e.is_finite().then_some((g, e))
+        };
+        // Best geometry and its profile error per kind: linear, concentric, focal.
+        let mut pool: [Option<(Geometry, f64)>; 3] = [None; 3];
+        let offer = |pool: &mut [Option<(Geometry, f64)>; 3], c: Option<(Geometry, f64)>| {
+            if let Some(c) = c {
+                let slot = &mut pool[kind(c.0)];
+                if slot.is_none_or(|s| c.1 < s.1) {
+                    *slot = Some(c);
+                }
+            }
+        };
+        offer(&mut pool, error(best.gradient.geometry));
+        if let Some(g) = linear {
+            offer(&mut pool, error(spanned(tuner.angle(g), pts)));
+        }
+        // Seeds are untuned candidates, all concentric.
+        if let Some(g) = radial {
+            offer(&mut pool, error(spanned(tuner.ellipse(g), pts)));
+        }
+        // A focus only pays off on a concentric fit that still misses well above the grain
+        // and at least rivals the linear one.
+        if let Some((g, e)) = pool[1]
+            && e - floor * tuner.n >= TUNE_MIN * tuner.n
+            && pool[0].is_none_or(|l| e <= l.1)
+        {
+            let mut starts = vec![g];
+            starts.extend(at_spots(g, &spots));
+            starts.extend(tuner.circles());
+            let focal = tuner.focus(&starts).map(|g| spanned(g, pts));
+            offer(&mut pool, focal.and_then(error));
+        }
+        let clearly = |rich: f64, simple: f64, ratio: f64| {
+            rich <= ratio * simple && simple - rich >= PREFER_GAIN * tuner.n
+        };
+        let mut pick = pool[0];
+
+        for (c, ratio) in [(pool[1], RADIAL_RATIO), (pool[2], FOCAL_RATIO)] {
+            if let Some(c) = c
+                && pick.is_none_or(|p| clearly(c.1, p.1, ratio))
+            {
+                pick = Some(c);
+            }
+        }
+        match pick {
+            Some((g, _)) if g != best.gradient.geometry => profile(g, pts, max_stops, None)
+                .filter(|f| f.sse < best.sse)
+                .unwrap_or(best),
+            _ => best,
+        }
+    }
+}
+
+/// Linear, concentric or focal: the index of a geometry's kind, simplest first.
+fn kind(g: Geometry) -> usize {
+    match g {
+        Geometry::Linear { .. } => 0,
+        Geometry::Radial { focus, .. } => 1 + usize::from(focus != [0.0; 2]),
+    }
+}
+
+/// `g` stretched so `pts` run up to `t = 1`, and for a linear axis start at `t = 0`.
+fn spanned(g: Geometry, pts: &[Pt]) -> Geometry {
+    let (lo, hi) = t_range(g, pts);
+    match g {
+        Geometry::Linear { from, to } => {
+            let at = |t: f32| [0, 1].map(|k| from[k] + (to[k] - from[k]) * t);
+            Geometry::Linear {
+                from: at(lo),
+                to: at(hi.max(lo + 1e-3)),
+            }
+        }
+        Geometry::Radial { .. } => g.scaled(hi.max(1e-3)),
+    }
+}
+
+/// Lowest and highest parameter of `pts` along `g`.
+fn t_range(g: Geometry, pts: &[Pt]) -> (f32, f32) {
+    let param = Param::new(g);
+    pts.iter()
+        .map(|s| param.at(s.p))
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), t| {
+            (a.min(t), b.max(t))
+        })
+}
+
+/// Geometry search over an even subsample of a fit's points, scored by the color spread
+/// within narrow `t` bins, which stays smooth in the geometry where a free stop search jumps.
+struct Tuner {
+    pts: Vec<Pt>,
+    cc: f64,
+    n: f64,
+    /// Longest semi-axis a radial may take, and the first step of a center search.
+    reach: f32,
+    step: f64,
+}
+
+impl Tuner {
+    fn new(all: &[Pt]) -> Self {
+        let pts: Vec<Pt> = all
+            .iter()
+            .step_by(all.len().div_ceil(TUNE_SAMPLES).max(1))
+            .copied()
+            .collect();
+        let (lo, hi) = pts.iter().fold(
+            ([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]),
+            |(lo, hi), s| {
+                (
+                    [0, 1].map(|k| lo[k].min(s.p[k])),
+                    [0, 1].map(|k| hi[k].max(s.p[k])),
+                )
+            },
+        );
+        let diag = (hi[0] - lo[0]).hypot(hi[1] - lo[1]).max(1.0);
+        Self {
+            cc: sum_cc(&pts, None),
+            n: pts.iter().map(|s| s.w as f64).sum(),
+            reach: MAX_RADIUS * diag,
+            step: f64::from(diag) / 10.0,
+            pts,
+        }
+    }
+
+    /// Profile error along `g`, spanned or not, or `INFINITY` when `g` spans nothing.
+    fn score(&self, g: Geometry) -> f64 {
+        Spread::loose(g, &self.pts).map_or(f64::INFINITY, |s| self.error(&s))
+    }
+
+    fn error(&self, s: &Spread) -> f64 {
+        s.binned(&self.pts, None, self.cc).steps(TUNE_BIN)
+    }
+
+    /// `score` of a radial, or `INFINITY` once spanning it would stretch a semi-axis past
+    /// `reach`: there it only mimics a linear ramp.
+    fn radial(&self, g: Geometry) -> f64 {
+        let Geometry::Radial { axes: [a, b], .. } = g else {
+            return f64::INFINITY;
+        };
+        let Some(s) = Spread::loose(g, &self.pts) else {
+            return f64::INFINITY;
+        };
+        let longest = a[0].hypot(a[1]).max(b[0].hypot(b[1]));
+        if (s.lo + s.range) * longest <= self.reach {
+            self.error(&s)
+        } else {
+            f64::INFINITY
+        }
+    }
+
+    /// The linear axis from the seed's start, turned to the best angle; unspanned.
+    fn angle(&self, seed: Geometry) -> Geometry {
+        let Geometry::Linear { from, to } = seed else {
+            return seed;
+        };
+        let at = |th: f64| Geometry::Linear {
+            from,
+            to: [from[0] + th.cos() as f32, from[1] + th.sin() as f32],
+        };
+        let th0 = f64::from(to[1] - from[1]).atan2(f64::from(to[0] - from[0]));
+        let ([th], _) = nelder_mead(|[th]| self.score(at(th)), [th0], [0.15], ANGLE_EVALS);
+        at(th)
+    }
+
+    /// The seed's ellipse made concentric, moved and then reshaped to the best center, aspect
+    /// and tilt; unspanned.
+    fn ellipse(&self, seed: Geometry) -> Geometry {
+        let Geometry::Radial {
+            center,
+            axes: [a, b],
+            ..
+        } = seed
+        else {
+            return seed;
+        };
+        let (la, lb) = (f64::from(a[0].hypot(a[1])), f64::from(b[0].hypot(b[1])));
+        if la < 1e-6 || lb < 1e-6 {
+            return seed;
+        }
+        // x = [cx, cy, ln(|b| / |a|), angle of a]. `b` turns a quarter from `a` either way.
+        let turn = (a[0] * b[1] - a[1] * b[0]).signum() as f64;
+        let at = |[cx, cy, aspect, th]: [f64; 4]| {
+            let (s, c) = th.sin_cos();
+            let lb = la * aspect.exp();
+            Geometry::Radial {
+                center: [cx as f32, cy as f32],
+                axes: [
+                    [(c * la) as f32, (s * la) as f32],
+                    [(-s * lb * turn) as f32, (c * lb * turn) as f32],
+                ],
+                focus: [0.0; 2],
+            }
+        };
+        let err = |x: [f64; 4]| {
+            if x[2].abs() > MAX_ASPECT.ln() {
+                return f64::INFINITY;
+            }
+            self.radial(at(x))
+        };
+        let x0 = [
+            center[0] as f64,
+            center[1] as f64,
+            (lb / la).ln(),
+            f64::from(a[1]).atan2(f64::from(a[0])),
+        ];
+        let ([cx, cy], _) = nelder_mead(
+            |[cx, cy]| err([cx, cy, x0[2], x0[3]]),
+            [x0[0], x0[1]],
+            [self.step; 2],
+            CENTER_EVALS,
+        );
+        let ([aspect, th], e) = nelder_mead(
+            |[aspect, th]| err([cx, cy, aspect, th]),
+            [x0[2], x0[3]],
+            [0.2, 0.3],
+            SHAPE_EVALS,
+        );
+        if e.is_finite() {
+            at([cx, cy, aspect, th])
+        } else {
+            seed
+        }
+    }
+
+    /// The best focal radial from the best-profiling of `starts`, searched over its focal
+    /// point `f` and drift `v`: in the start's axis coordinates the level set of radius `r` is
+    /// the circle about `f + r v`, so `x = [f, v]` spans the focal radials of that shape,
+    /// concentric at `v = 0`. Unspanned; a geometry's `focus` is `-v` with its center at
+    /// `f + v`.
+    fn focus(&self, starts: &[Geometry]) -> Option<Geometry> {
+        let (start, _) = starts
+            .iter()
+            .map(|&g| (g, self.radial(g)))
+            .filter(|(_, e)| e.is_finite())
+            .min_by(|a, b| a.1.total_cmp(&b.1))?;
+        let Geometry::Radial {
+            center,
+            axes: [a, b],
+            focus,
+        } = start
+        else {
+            return None;
+        };
+        let at = |[fx, fy, vx, vy]: [f64; 4]| {
+            let v = [vx as f32, vy as f32];
+            Geometry::Radial {
+                center: [0, 1].map(|k| [fx, fy][k] as f32 + v[0] * a[k] + v[1] * b[k]),
+                axes: [a, b],
+                focus: [-v[0], -v[1]],
+            }
+        };
+        let err = |x: [f64; 4]| {
+            if x[2].hypot(x[3]) > f64::from(MAX_FOCUS) {
+                return f64::INFINITY;
+            }
+            self.radial(at(x))
+        };
+        let f = [0, 1].map(|k| (center[k] + focus[0] * a[k] + focus[1] * b[k]) as f64);
+        let x0 = [f[0], f[1], -focus[0] as f64, -focus[1] as f64];
+        let (x, _) = nelder_mead(err, x0, [self.step, self.step, 0.3, 0.3], FOCUS_EVALS);
+        Some(at(x))
+    }
+
+    /// Focal circles read off the color field: the points split into `CIRCLE_SLICES` runs of
+    /// their color along its principal axis, each run gets an algebraic circle fit, and the
+    /// fitted centers drift linearly with radius as a focal radial's level sets do. `None`
+    /// when too few runs make circles.
+    fn circles(&self) -> Option<Geometry> {
+        let pts = &self.pts;
+        let axis = color_axis(pts);
+        let value = |s: &Pt| (0..3).map(|k| axis[k] * s.c[k] as f64).sum::<f64>();
+        let mut order: Vec<(f64, usize)> = pts.iter().map(value).zip(0..).collect();
+        order.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // Positions relative to the first point keep the moments well conditioned.
+        let origin = pts[0].p.map(f64::from);
+        let mut rings: Vec<Ring> = Vec::with_capacity(CIRCLE_SLICES);
+        for run in order.chunks(pts.len().div_ceil(CIRCLE_SLICES)) {
+            // Kasa: x² + y² + D x + E y + F = 0 by least squares.
+            let mut m = [[0f64; 4]; 3];
+            let mut n = 0.0;
+            for &(_, i) in run {
+                let s = &pts[i];
+                let (x, y, w) = (
+                    s.p[0] as f64 - origin[0],
+                    s.p[1] as f64 - origin[1],
+                    s.w as f64,
+                );
+                let z = x * x + y * y;
+                for (row, a) in m.iter_mut().zip([x, y, 1.0]) {
+                    for (cell, b) in row.iter_mut().zip([x, y, 1.0, -z]) {
+                        *cell += w * a * b;
+                    }
+                }
+                n += w;
+            }
+            let Some([d, e, f]) = solve3(m) else {
+                continue;
+            };
+            let c = [-0.5 * d, -0.5 * e];
+            let r2 = c[0] * c[0] + c[1] * c[1] - f;
+            if r2 > 1.0 && r2.sqrt() <= f64::from(self.reach) {
+                rings.push(Ring {
+                    w: n,
+                    c: [origin[0] + c[0], origin[1] + c[1]],
+                    r: r2.sqrt(),
+                });
+            }
+        }
+        if rings.len() < 3 {
+            return None;
+        }
+        // Weighted line through (radius, center): center = f + radius * v.
+        let total: f64 = rings.iter().map(|r| r.w).sum();
+        let mean = |g: &dyn Fn(&Ring) -> f64| rings.iter().map(|r| r.w * g(r)).sum::<f64>() / total;
+        let (mr, mx, my) = (mean(&|r| r.r), mean(&|r| r.c[0]), mean(&|r| r.c[1]));
+        let var = mean(&|r| (r.r - mr).powi(2));
+        if var < 1e-6 {
+            return None;
+        }
+        let mut v = [
+            mean(&|r| (r.r - mr) * (r.c[0] - mx)) / var,
+            mean(&|r| (r.r - mr) * (r.c[1] - my)) / var,
+        ];
+        let len = v[0].hypot(v[1]);
+        let cap = f64::from(MAX_FOCUS) * 0.95;
+        if len > cap {
+            v = v.map(|x| x * cap / len);
+        }
+        let f = [mx - v[0] * mr, my - v[1] * mr];
+        let radius = rings.iter().map(|r| r.r).fold(0f64, f64::max);
+        Some(Geometry::Radial {
+            center: [0, 1].map(|k| (f[k] + v[k] * radius) as f32),
+            axes: [[radius as f32, 0.0], [0.0, radius as f32]],
+            focus: v.map(|x| -x as f32),
+        })
+    }
+}
+
+/// A circle fit to one color slice of a focal estimate: its total weight, center and radius.
+struct Ring {
+    w: f64,
+    c: [f64; 2],
+    r: f64,
+}
+
+/// The seed radial's shape with its focus on each of `spots`, pulled inside the cap.
+fn at_spots(seed: Geometry, spots: &[P]) -> impl Iterator<Item = Geometry> + '_ {
+    let param = Param::new(seed);
+    spots.iter().filter_map(move |&s| {
+        let Geometry::Radial { center, axes, .. } = seed else {
+            return None;
+        };
+        let q = [s[0] - center[0], s[1] - center[1]];
+        let f = param.rows.map(|r| r[0] * q[0] + r[1] * q[1]);
+        let (len, cap) = (f[0].hypot(f[1]), 0.95 * MAX_FOCUS);
+        Some(Geometry::Radial {
+            center,
+            axes,
+            focus: if len > cap {
+                f.map(|x| x * cap / len)
+            } else {
+                f
+            },
+        })
+    })
+}
+
+/// Solution of the 3×3 system whose rows are `[a, b, c | rhs]`, by Cramer's rule; `None`
+/// when singular.
+fn solve3(m: [[f64; 4]; 3]) -> Option<[f64; 3]> {
+    let det = |c: [usize; 3]| {
+        let e = |r: usize, k: usize| m[r][c[k]];
+        e(0, 0) * (e(1, 1) * e(2, 2) - e(1, 2) * e(2, 1))
+            - e(0, 1) * (e(1, 0) * e(2, 2) - e(1, 2) * e(2, 0))
+            + e(0, 2) * (e(1, 0) * e(2, 1) - e(1, 1) * e(2, 0))
+    };
+    let d = det([0, 1, 2]);
+    let scale = m
+        .iter()
+        .flat_map(|r| &r[..3])
+        .fold(0f64, |a, &v| a.max(v.abs()));
+    if d.abs() <= 1e-12 * scale.powi(3) {
+        return None;
+    }
+    Some([det([3, 1, 2]) / d, det([0, 3, 2]) / d, det([0, 1, 3]) / d])
+}
+
+/// `g` retuned to a widened set of points: a linear axis's angle, a concentric radial's
+/// center and shape, or a focal one's focal point and drift. Kept only when it profiles better
+/// than `g` there.
+fn retuned(g: Geometry, pts: &[Pt]) -> Geometry {
+    let tuner = Tuner::new(pts);
+    let tuned = match g {
+        Geometry::Linear { .. } => tuner.angle(g),
+        Geometry::Radial { focus, .. } if focus == [0.0; 2] => tuner.ellipse(g),
+        Geometry::Radial { .. } => tuner.focus(&[g]).unwrap_or(g),
+    };
+    if tuner.score(tuned) < tuner.score(g) {
+        tuned
+    } else {
+        g
+    }
+}
+
+/// Nelder–Mead minimum of `f` from `x0`, its first simplex stepping `step` along each axis,
+/// within about `evals` evaluations: the best point and its value.
+fn nelder_mead<const D: usize>(
+    f: impl Fn([f64; D]) -> f64,
+    x0: [f64; D],
+    step: [f64; D],
+    evals: usize,
+) -> ([f64; D], f64) {
+    let mut s: Vec<([f64; D], f64)> = (0..=D)
+        .map(|i| {
+            let mut x = x0;
+            if i > 0 {
+                x[i - 1] += step[i - 1];
+            }
+            (x, f(x))
+        })
+        .collect();
+    let mut used = D + 1;
+    while used < evals {
+        s.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let worst = s[D];
+        let mut c = [0f64; D];
+        for (x, _) in &s[..D] {
+            for j in 0..D {
+                c[j] += x[j] / D as f64;
+            }
+        }
+        // The point `a` of the way from the centroid to the worst vertex.
+        let along = |a: f64| std::array::from_fn(|j| c[j] + a * (worst.0[j] - c[j]));
+        let r = along(-1.0);
+        let fr = f(r);
+        used += 1;
+        if fr < s[0].1 {
+            let e = along(-2.0);
+            let fe = f(e);
+            used += 1;
+            s[D] = if fe < fr { (e, fe) } else { (r, fr) };
+        } else if fr < s[D - 1].1 {
+            s[D] = (r, fr);
+        } else {
+            let k = along(0.5);
+            let fk = f(k);
+            used += 1;
+            if fk < worst.1 {
+                s[D] = (k, fk);
+            } else {
+                // Shrink toward the best vertex.
+                let b = s[0].0;
+                for v in &mut s[1..] {
+                    v.0 = std::array::from_fn(|j| b[j] + 0.5 * (v.0[j] - b[j]));
+                    v.1 = f(v.0);
+                }
+                used += D;
+            }
+        }
+    }
+    s.into_iter()
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .expect("simplex")
 }
 
 /// Maps `0..n` across threads for big fits; small ones run inside parallel callers.
@@ -1375,13 +2079,7 @@ fn restop(geometry: Geometry, pts: &[Pt]) -> Option<Fit> {
                 to: at(hi),
             }
         }
-        Geometry::Radial { center, axes } => {
-            let s = hi.max(1.0);
-            Geometry::Radial {
-                center,
-                axes: axes.map(|a| [a[0] * s, a[1] * s]),
-            }
-        }
+        Geometry::Radial { .. } => geometry.scaled(hi.max(1.0)),
     };
     profile(geometry, pts, MAX_STOPS, None).map(|f| robust(f, pts))
 }
@@ -1807,6 +2505,7 @@ fn radials(c: [f64; 2], [a, b, cc]: [f64; 3], pts: &[Pt]) -> Vec<Geometry> {
         Geometry::Radial {
             center,
             axes: [axis(v1, s1), axis(v2, s2)],
+            focus: [0.0; 2],
         }
     };
     let (e, r) = (e2.sqrt(), r2.sqrt());
@@ -1911,10 +2610,21 @@ struct Spread {
 }
 
 impl Spread {
+    /// Over `g`'s parameters as fit stops use them: a linear axis already spans its pixels, so
+    /// its stops cover exactly 0..1.
     fn new(g: Geometry, pts: &[Pt]) -> Option<Self> {
+        Self::over(g, pts, true)
+    }
+
+    /// Over the pixels' own parameter range, for a geometry not yet spanned to them.
+    fn loose(g: Geometry, pts: &[Pt]) -> Option<Self> {
+        Self::over(g, pts, false)
+    }
+
+    fn over(g: Geometry, pts: &[Pt], spanned: bool) -> Option<Self> {
         let param = Param::new(g);
-        let ts: Vec<f32> = pts.iter().map(|s| param.at(s.p)).collect();
-        let (lo, hi) = ts
+        let mut ts: Vec<f32> = pts.iter().map(|s| param.at(s.p)).collect();
+        let (mut lo, mut hi) = ts
             .iter()
             .fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), &t| {
                 (a.min(t), b.max(t))
@@ -1923,11 +2633,21 @@ impl Spread {
         if span.is_nan() || span <= 1e-4 {
             return None;
         }
-        // Linear axes span exactly 0..1; radial ones start where the data does.
-        let lo = if matches!(g, Geometry::Radial { .. }) {
-            lo.max(0.0)
-        } else {
-            0.0
+        // Renderers clamp stop offsets to 1, so stops end there: a geometry whose pixels run
+        // past it stretches until they stop at `t = 1`.
+        let mut g = g;
+        if spanned && hi > 1.0 {
+            g = g.scaled(hi);
+            for t in &mut ts {
+                *t /= hi;
+            }
+            (lo, hi) = (lo / hi, 1.0);
+        }
+        // Radial parameters start where the data does, but never below the center.
+        let lo = match g {
+            Geometry::Radial { .. } => lo.max(0.0),
+            Geometry::Linear { .. } if spanned => 0.0,
+            Geometry::Linear { .. } => lo,
         };
         let hi = hi.max(lo + 1e-4);
         Some(Self {
@@ -2015,6 +2735,23 @@ impl Binned {
         self.normal(knots).sse(self.total_cc)
     }
 
+    /// Squared error about each bin's mean color, bins merged `width` at a time: the error of
+    /// the best step profile, which follows any curve of color along the parameter.
+    fn steps(&self, width: usize) -> f64 {
+        let explained: f64 = (0..BINS)
+            .step_by(width)
+            .map(|a| {
+                let s = self.prefix[(a + width).min(BINS)] - self.prefix[a];
+                if s.n > 0.0 {
+                    s.c.iter().map(|c| c * c).sum::<f64>() / s.n
+                } else {
+                    0.0
+                }
+            })
+            .sum();
+        (self.total_cc - explained).max(0.0)
+    }
+
     /// Greedy knots: each added stop goes where it helps most, then earlier knots re-settle.
     /// The search compares errors alone; the chosen knots get their colors at the end.
     fn stops(&self, max_stops: usize) -> Option<Fit> {
@@ -2073,19 +2810,22 @@ impl Binned {
             best_knots = knots;
         }
         let colors = self.normal(&best_knots).colors()?;
+        // The clamp only absorbs rounding: a stop spread already ends by `t = 1`.
         let stops = best_knots
             .iter()
             .zip(colors)
             .map(|(&k, color)| Stop {
-                offset: self.lo + self.range * k as f32 / BINS as f32,
+                offset: (self.lo + self.range * k as f32 / BINS as f32).clamp(0.0, 1.0),
                 color: color.map(|v| v.clamp(0.0, 255.0) as f32),
             })
             .collect();
+        let gradient = Gradient {
+            geometry: self.geometry,
+            stops,
+        };
+        debug_assert!(gradient.offsets_valid(), "{:?}", gradient.stops);
         Some(Fit {
-            gradient: Gradient {
-                geometry: self.geometry,
-                stops,
-            },
+            gradient,
             sse: best.max(0.0),
         })
     }
@@ -2224,7 +2964,7 @@ mod tests {
             weight: &weight,
             crust: &crust,
         };
-        fit(&px, &points(&px, &sm), &sm, &[0]).expect("fit")
+        fit(&px, &points(&px, &sm), &sm, &[0]).expect("fit").fit
     }
 
     #[test]
@@ -2462,7 +3202,7 @@ mod tests {
             crust: &crust,
         };
         let pts = points(&px, &sm);
-        let plain = fit(&px, &pts, &sm, &[0]).expect("fit");
+        let plain = fit(&px, &pts, &sm, &[0]).expect("fit").fit;
         let ramp_error = |f: &Fit| -> f64 {
             pts.iter()
                 .filter(|s| !blob(s.p[0], s.p[1]))
@@ -2589,6 +3329,7 @@ mod tests {
         let radial = Geometry::Radial {
             center: [5.0, 6.0],
             axes: [[4.0, 1.0], [-0.5, 2.0]],
+            focus: [0.0; 2],
         };
         for p in [[0.0, 0.0], [7.5, 3.25], [-4.0, 12.0], [5.0, 6.0]] {
             let d = [8.0f32, 6.0];
@@ -2603,6 +3344,7 @@ mod tests {
         let flat = Geometry::Radial {
             center: [1.0, 1.0],
             axes: [[1.0, 1.0], [2.0, 2.0]],
+            focus: [0.0; 2],
         };
         assert_eq!(flat.t([9.0, 4.0]), 0.0);
     }
@@ -2644,6 +3386,7 @@ mod tests {
             Geometry::Radial {
                 center: [12.0, 9.0],
                 axes: [[20.0, 0.0], [0.0, 14.0]],
+                focus: [0.0; 2],
             },
         ] {
             let spread = Spread::new(g, &pts).unwrap();
@@ -2668,5 +3411,307 @@ mod tests {
             panic!("radial");
         };
         assert!((a[0] - b[1]).abs() < 1e-4 && a[1] == 0.0 && b[0] == 0.0);
+    }
+
+    /// A badge face: an off-center focal radial clipped to a disk on white and punctured by a
+    /// flat star, as `drawBadge` paints it. Returns the raster, the face's gradient, and per
+    /// pixel 0 for the backdrop, 1 for the star and 2 for the face.
+    fn badge_face() -> (Raster, Gradient, Vec<u8>) {
+        let face = Gradient {
+            geometry: Geometry::Radial {
+                center: [100.0, 100.0],
+                axes: [[95.0, 0.0], [0.0, 95.0]],
+                focus: [-0.3, -0.35],
+            },
+            stops: [
+                (0.0, [165.0, 180.0, 252.0]),
+                (0.45, [99.0, 102.0, 241.0]),
+                (0.8, [124.0, 58.0, 237.0]),
+                (1.0, [76.0, 29.0, 149.0]),
+            ]
+            .map(|(offset, color)| Stop { offset, color })
+            .to_vec(),
+        };
+        let star: Vec<P> = (0..10)
+            .map(|k| {
+                let r = if k % 2 == 0 { 45.0 } else { 19.0 };
+                let a = -std::f32::consts::FRAC_PI_2 + k as f32 * std::f32::consts::PI / 5.0;
+                [100.0 + r * a.cos(), 104.0 + r * a.sin()]
+            })
+            .collect();
+        let in_star = |x: f32, y: f32| {
+            let mut inside = false;
+            for i in 0..star.len() {
+                let (a, b) = (star[i], star[(i + star.len() - 1) % star.len()]);
+                if (a[1] > y) != (b[1] > y) && x < a[0] + (y - a[1]) * (b[0] - a[0]) / (b[1] - a[1])
+                {
+                    inside = !inside;
+                }
+            }
+            inside
+        };
+        let kind = |x: f32, y: f32| {
+            if (x - 100.0).hypot(y - 100.0) > 88.0 {
+                0
+            } else if in_star(x, y) {
+                1
+            } else {
+                2
+            }
+        };
+        let r = raster(200, 200, |x, y| match kind(x, y) {
+            0 => [255; 3],
+            1 => [252, 211, 77],
+            _ => rgb8(face.color_at([x, y])),
+        });
+        let kinds = (0..200 * 200)
+            .map(|i| kind((i % 200) as f32 + 0.5, (i / 200) as f32 + 0.5))
+            .collect();
+        (r, face, kinds)
+    }
+
+    #[test]
+    fn restop_keeps_a_focal_radial_mapping() {
+        let g = Geometry::Radial {
+            center: [60.0, 60.0],
+            axes: [[40.0, 0.0], [0.0, 30.0]],
+            focus: [0.4, -0.3],
+        };
+        for p in [[10.0, 20.0], [60.0, 60.0], [95.0, 70.0]] {
+            let (t, scaled) = (g.t(p), g.scaled(2.5).t(p));
+            assert!(
+                (scaled - t / 2.5).abs() < 1e-4,
+                "{p:?}: {scaled} vs {t} / 2.5"
+            );
+        }
+        // The ramp runs past `t = 1` toward the corners, so restop must widen the geometry.
+        let (a, b) = ([30.0, 20.0, 90.0], [250.0, 200.0, 120.0]);
+        let r = raster(120, 120, |x, y| mix(a, b, g.t([x, y]) / 2.0));
+        let px: Vec<u32> = (0..120 * 120).collect();
+        let region = vec![0u32; px.len()];
+        let weight = vec![1f32; px.len()];
+        let crust = vec![false; px.len()];
+        let sm = Samples {
+            w: 120,
+            rgb: &r.rgb,
+            region: &region,
+            weight: &weight,
+            crust: &crust,
+        };
+        let f = restop(g, &points(&px, &sm)).expect("restop");
+        let Geometry::Radial { focus, .. } = f.gradient.geometry else {
+            panic!("{:?}", f.gradient.geometry)
+        };
+        assert_eq!(focus, [0.4, -0.3]);
+        for p in [
+            [5.0, 5.0],
+            [60.0, 60.0],
+            [76.0, 48.0],
+            [115.0, 110.0],
+            [20.0, 100.0],
+        ] {
+            let want = mix(a, b, g.t(p) / 2.0);
+            let got = f.gradient.color_at(p);
+            for k in 0..3 {
+                assert!(
+                    (got[k] - want[k] as f32).abs() < 4.0,
+                    "{p:?}: {got:?} vs {want:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn small_highlight_does_not_grow_over_the_heavier_body_beside_it() {
+        // A white highlight in four rings fades into a large body whose shading continues the
+        // same radial, so one gradient fits both; the body still must not join the highlight.
+        let (w, h) = (160usize, 120usize);
+        let (spot, rad) = ([110.0, 40.0], 16.0);
+        let rim = [120.0, 140.0, 200.0];
+        let dist = |x: f32, y: f32| (x - spot[0]).hypot(y - spot[1]);
+        let r = raster(w, h, |x, y| {
+            let d = dist(x, y);
+            if d < rad {
+                mix(rim, [255.0, 250.0, 235.0], 1.0 - d / rad)
+            } else {
+                mix(rim, [50.0, 60.0, 140.0], (d - rad) / 1500.0)
+            }
+        });
+        let labels: Vec<u16> = (0..w * h)
+            .map(|i| {
+                let d = dist((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
+                if d < rad {
+                    1 + (4.0 * d / rad) as u16
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let (seg, palette) = segmented(&r, &labels);
+        let crisp = crisp_cracks(&seg, &r);
+        let (weight, crust) = weights(&seg, &crisp, &CRUST, None);
+        let sm = Samples {
+            w,
+            rgb: &r.rgb,
+            region: &seg.region,
+            weight: &weight,
+            crust: &crust,
+        };
+        let members = Members::new(&seg);
+        let id = |x: f32, y: f32| seg.region[y as usize * w + x as usize];
+        let body = id(5.0, 5.0);
+        let rings: Vec<u32> = (0..4)
+            .map(|k| id(spot[0] + rad * (k as f32 + 0.5) / 4.0, spot[1]))
+            .collect();
+        let mut free = vec![false; seg.regions.len()];
+        free[body as usize] = true;
+        let ctx = Ctx {
+            loose: vec![(body.min(rings[3]), body.max(rings[3]), 0.0)],
+            free,
+            ..Ctx::new(&members, &sm, &seg, &palette, None)
+        };
+        let links: Vec<Link> = rings
+            .windows(2)
+            .map(|p| (p[0].min(p[1]), p[0].max(p[1]), 0.0))
+            .collect();
+        let mut core = rings.clone();
+        core.sort_unstable();
+        let g = ctx.gather(&core, SAMPLES);
+        let mut f = fit(&g.px, &g.pts, &sm, &core).expect("fit").fit;
+        let mut taken = core.clone();
+        grow(&mut core, &mut f, &links, &mut taken, &ctx);
+        assert!(!core.contains(&body), "{core:?}");
+    }
+
+    #[test]
+    fn focal_rings_around_a_star_merge_into_one_focal_radial() {
+        let (r, face, kinds) = badge_face();
+        // The face splits into rings of its parameter, which the star cuts further.
+        let labels: Vec<u16> = (0..200 * 200)
+            .map(|i| match kinds[i] {
+                2 => 2 + (face.geometry.t(r_pos(i)) * 10.0) as u16,
+                k => k as u16,
+            })
+            .collect();
+        let (mut seg, palette) = segmented(&r, &labels);
+        assert!(seg.regions.len() >= 12, "{}", seg.regions.len());
+        let fills = apply(&mut seg, &palette, &r, &r);
+        let at = |p: [usize; 2]| seg.region[p[1] * 200 + p[0]];
+        let probes: Vec<[usize; 2]> = (0..12)
+            .map(|k| {
+                let a = k as f32 * std::f32::consts::PI / 6.0;
+                let d = if k % 2 == 0 { 78.0 } else { 58.0 };
+                [
+                    (100.0 + d * a.cos()) as usize,
+                    (100.0 + d * a.sin()) as usize,
+                ]
+            })
+            .chain([[72, 68], [100, 30]])
+            .collect();
+        let id = at(probes[0]);
+        let Some(g) = &fills[id as usize] else {
+            panic!("face has no gradient");
+        };
+        assert!(
+            matches!(g.geometry, Geometry::Radial { focus, .. } if focus != [0.0; 2]),
+            "{g:?}"
+        );
+        assert!(g.offsets_valid(), "{:?}", g.stops);
+        for p in probes {
+            assert_eq!(at(p), id, "face at {p:?} joins one region");
+            let (want, got) = (
+                r.rgb[p[1] * 200 + p[0]],
+                g.color_at(r_pos(p[1] * 200 + p[0])),
+            );
+            for k in 0..3 {
+                assert!(
+                    (got[k] - want[k] as f32).abs() < 8.0,
+                    "{p:?}: {got:?} vs {want:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn color_at_t_clamps_offsets_as_svg_does() {
+        let (black, gray, white) = ([0.0; 3], [100.0; 3], [200.0; 3]);
+        let g = Gradient {
+            geometry: Geometry::Linear {
+                from: [0.0, 0.0],
+                to: [1.0, 0.0],
+            },
+            stops: [(-0.5, black), (0.5, gray), (4.0, white)]
+                .map(|(offset, color)| Stop { offset, color })
+                .to_vec(),
+        };
+        assert!(!g.offsets_valid());
+        // SVG reads the offsets as 0, 0.5 and 1.
+        assert_eq!(g.color_at_t(0.0), black);
+        assert_eq!(g.color_at_t(0.25), [50.0; 3]);
+        assert_eq!(g.color_at_t(0.75), [150.0; 3]);
+        assert_eq!(g.color_at_t(1.0), white);
+        assert_eq!(g.color_at_t(2.0), white);
+        // An offset below the one before reads as that one: a hard step.
+        let g = Gradient {
+            stops: [(0.0, black), (0.6, gray), (0.3, white)]
+                .map(|(offset, color)| Stop { offset, color })
+                .to_vec(),
+            ..g
+        };
+        assert_eq!(g.color_at_t(0.3), [50.0; 3]);
+        assert_eq!(g.color_at_t(0.7), white);
+    }
+
+    #[test]
+    fn focal_tuning_past_t_one_keeps_stops_in_range() {
+        let (r, face, kinds) = badge_face();
+        let px: Vec<u32> = (0..200 * 200).filter(|&i| kinds[i as usize] == 2).collect();
+        let region = vec![0u32; 200 * 200];
+        let weight = vec![1f32; 200 * 200];
+        let crust = vec![false; 200 * 200];
+        let sm = Samples {
+            w: 200,
+            rgb: &r.rgb,
+            region: &region,
+            weight: &weight,
+            crust: &crust,
+        };
+        let pts = points(&px, &sm);
+        // Rendered as SVG clamps it, a fit must miss its pixels by the error it was fit with.
+        let renders = |f: &Fit| {
+            let shade = f.gradient.shader();
+            let sse: f64 = pts.iter().map(|s| sq_dist(s.c, shade.at(s.p))).sum();
+            assert!(f.gradient.offsets_valid(), "{:?}", f.gradient.stops);
+            assert!((sse - f.sse).abs() <= 0.01 * f.sse, "{sse} vs {}", f.sse);
+            let rms = (sse / (3 * pts.len()) as f64).sqrt();
+            assert!(rms < 8.0, "rms {rms}");
+        };
+        // The focus search runs unspanned: from a small seed the face reaches far past `t = 1`.
+        let seed = Geometry::Radial {
+            center: [100.0, 100.0],
+            axes: [[40.0, 0.0], [0.0, 40.0]],
+            focus: [0.0; 2],
+        };
+        let raw = Tuner::new(&pts).focus(&[seed]).expect("focus");
+        assert!(t_range(raw, &pts).1 > 1.5, "{raw:?}");
+        renders(&profile(raw, &pts, MAX_STOPS, None).expect("profile"));
+        // The whole tuning pass, from a fit over the face.
+        let g = Gathered {
+            flat: mean_sse(&pts),
+            floor: 0.0,
+            n: pts.len() as f64,
+            px: px.clone(),
+            pts: pts.clone(),
+        };
+        let f = fit(&px, &pts, &sm, &[0]).expect("fit").tuned(&g);
+        renders(&f);
+        let want = face.color_at([100.0, 60.0]);
+        let got = f.gradient.color_at([100.0, 60.0]);
+        assert!(sq_dist(want, got) < 64.0, "{got:?} vs {want:?}");
+    }
+
+    /// Center of pixel `i` in a 200-pixel-wide raster.
+    fn r_pos(i: usize) -> P {
+        [(i % 200) as f32 + 0.5, (i / 200) as f32 + 0.5]
     }
 }
