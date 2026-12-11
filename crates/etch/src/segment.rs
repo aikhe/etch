@@ -70,9 +70,8 @@ pub fn segment(
     if p.fixed_palette.is_none() || palette.len() > 1 {
         relax(&mut labels, &best, &lc, &pal, w, h, p);
     }
-    let raw = to_luma_chroma(&r.rgb);
     for _ in 0..4 {
-        if !refine(&mut labels, &raw, &source.rgb, &pal, w, h, p) {
+        if !refine(&mut labels, &r.rgb, &source.rgb, &pal, w, h, p) {
             break;
         }
     }
@@ -102,7 +101,7 @@ enum Fate {
 /// Returns whether any label changed.
 fn refine(
     labels: &mut [u16],
-    raw: &[LumaChroma],
+    raw: &[[u8; 3]],
     src: &[[u8; 3]],
     pal: &[LumaChroma],
     w: usize,
@@ -223,7 +222,8 @@ fn refine(
             }
             *l = match fates[id as usize] {
                 Fate::Split(a, b) => {
-                    let (t, _) = project(raw[i], color(a), color(b));
+                    // Only bridge pixels need their original, pre-deblend color.
+                    let (t, _) = project(LumaChroma::from_rgb8(raw[i]), color(a), color(b));
                     label_of(if t < 0.5 { a } else { b })
                 }
                 _ => label_of(id),
@@ -848,15 +848,7 @@ mod tests {
         let h = labels.len() / w;
         let rgb: Vec<[u8; 3]> = (0..labels.len()).map(raw).collect();
         let mut out = labels.to_vec();
-        refine(
-            &mut out,
-            &to_luma_chroma(&rgb),
-            &rgb,
-            &to_luma_chroma(colors),
-            w,
-            h,
-            p,
-        );
+        refine(&mut out, &rgb, &rgb, &to_luma_chroma(colors), w, h, p);
         out
     }
 
