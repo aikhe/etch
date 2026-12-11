@@ -1708,7 +1708,33 @@ impl Tuner {
     }
 
     fn error(&self, s: &Spread) -> f64 {
-        s.binned(&self.pts, None, self.cc).steps(TUNE_BIN)
+        // Geometry tuning scores constant colors per interval. Skip the higher
+        // moments and full prefix table needed for piecewise-linear stop fits.
+        let mut bins = [[0.0; 4]; BINS];
+        for (p, u) in self.pts.iter().zip(s.us()) {
+            let b = &mut bins[bin(u)];
+            let w = p.w as f64;
+            b[0] += w;
+            for k in 0..3 {
+                b[k + 1] += w * p.c[k] as f64;
+            }
+        }
+        // Keep the stop solver's prefix-sum order, including its rounding at ties.
+        let mut prefix = [0.0; 4];
+        let mut explained = 0.0;
+        for group in bins.chunks(TUNE_BIN) {
+            let prev = prefix;
+            for b in group {
+                for k in 0..4 {
+                    prefix[k] += b[k];
+                }
+            }
+            let n = prefix[0] - prev[0];
+            if n > 0.0 {
+                explained += (1..4).map(|k| (prefix[k] - prev[k]).powi(2)).sum::<f64>() / n;
+            }
+        }
+        (self.cc - explained).max(0.0)
     }
 
     /// `score` of a radial, or `INFINITY` once spanning it would stretch a semi-axis past
@@ -2686,7 +2712,6 @@ impl Spread {
     /// `total_cc` is `sum_cc` of the same pixels and weights.
     fn binned(&self, pts: &[Pt], wts: Option<&[f32]>, total_cc: f64) -> Binned {
         let mut bins = [Moments::default(); BINS];
-        let bin = |u: f64| ((u * BINS as f64) as usize).min(BINS - 1);
         match wts {
             Some(wts) => {
                 for ((s, u), &w) in pts.iter().zip(self.us()).zip(wts) {
@@ -2714,6 +2739,10 @@ impl Spread {
     }
 }
 
+fn bin(u: f64) -> usize {
+    ((u * BINS as f64) as usize).min(BINS - 1)
+}
+
 /// Pixels binned along a geometry's normalized parameter `u` (0..=1 over `lo..lo + range`):
 /// all a stop solve needs, so one pass over the pixels serves any number of knot sets.
 struct Binned {
@@ -2737,6 +2766,7 @@ impl Binned {
 
     /// Squared error about each bin's mean color, bins merged `width` at a time: the error of
     /// the best step profile, which follows any curve of color along the parameter.
+    #[cfg(test)]
     fn steps(&self, width: usize) -> f64 {
         let explained: f64 = (0..BINS)
             .step_by(width)
@@ -3347,6 +3377,30 @@ mod tests {
             focus: [0.0; 2],
         };
         assert_eq!(flat.t([9.0, 4.0]), 0.0);
+    }
+
+    #[test]
+    fn tuning_error_matches_full_bin_statistics() {
+        let mut pts = ramp_points();
+        for (i, p) in pts.iter_mut().enumerate() {
+            p.w = (i % 13) as f32 / 13.0;
+        }
+        let tuner = Tuner::new(&pts);
+        for g in [
+            Geometry::Linear {
+                from: [0.0, 0.0],
+                to: [40.0, 30.0],
+            },
+            Geometry::Radial {
+                center: [12.0, 9.0],
+                axes: [[20.0, 0.0], [0.0, 14.0]],
+                focus: [0.3, -0.1],
+            },
+        ] {
+            let s = Spread::loose(g, &tuner.pts).unwrap();
+            let full = s.binned(&tuner.pts, None, tuner.cc);
+            assert_eq!(tuner.error(&s), full.steps(TUNE_BIN));
+        }
     }
 
     #[test]
