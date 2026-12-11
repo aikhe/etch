@@ -254,15 +254,33 @@ fn ring(m: &[bool], w: usize, h: usize, i: usize) -> [bool; 8] {
 
 /// Zhang–Suen thinning in place, to a skeleton at most a pixel or two thick.
 fn thin(m: &mut [bool], w: usize, h: usize) {
-    let mut live: Vec<usize> = (0..m.len()).filter(|&i| m[i]).collect();
+    // Both deletion rules require a missing cardinal neighbor. Only a deletion can
+    // expose a new boundary pixel, and a pixel on the boundary stays there until removed.
+    let mut boundary = Vec::new();
+    let mut seen = vec![false; m.len()];
+    for (i, &inside) in m.iter().enumerate() {
+        if inside
+            && (i % w == 0
+                || i % w + 1 == w
+                || i < w
+                || i + w >= m.len()
+                || !m[i - 1]
+                || !m[i + 1]
+                || !m[i - w]
+                || !m[i + w])
+        {
+            boundary.push(i);
+            seen[i] = true;
+        }
+    }
     let mut doomed = Vec::new();
     loop {
         let mut changed = false;
         for step in 0..2 {
             // Each step reads the mask as it stood, so its pixels test independently.
             let m_ref = &*m;
-            let found = par::map_blocks(live.len(), |range| {
-                live[range]
+            let found = par::map_blocks(boundary.len(), |range| {
+                boundary[range]
                     .iter()
                     .copied()
                     .filter(|&i| {
@@ -286,7 +304,15 @@ fn thin(m: &mut [bool], w: usize, h: usize) {
             for &i in &doomed {
                 m[i] = false;
             }
-            live.retain(|&i| m[i]);
+            boundary.retain(|&i| m[i]);
+            for &i in &doomed {
+                for j in around(w, h, i).into_iter().step_by(2).flatten() {
+                    if m[j] && !seen[j] {
+                        seen[j] = true;
+                        boundary.push(j);
+                    }
+                }
+            }
         }
         if !changed {
             break;
@@ -798,6 +824,28 @@ mod tests {
                 },
                 "{x},{y}"
             );
+        }
+    }
+
+    #[test]
+    fn thinning_reaches_the_interior_of_solid_masks() {
+        for (w, h, xs, ys) in [
+            (1, 17, 0..1, 0..17),
+            (19, 1, 0..19, 0..1),
+            (33, 33, 16..17, 16..17),
+            (81, 41, 20..60, 20..21),
+            (41, 81, 20..21, 20..60),
+        ] {
+            let mut m = vec![true; w * h];
+            thin(&mut m, w, h);
+            for (i, &pixel) in m.iter().enumerate() {
+                let (x, y) = (i % w, i / w);
+                assert_eq!(
+                    pixel,
+                    xs.contains(&x) && ys.contains(&y),
+                    "{w}x{h} at {x},{y}"
+                );
+            }
         }
     }
 
