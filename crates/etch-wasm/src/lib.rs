@@ -22,7 +22,7 @@ pub fn version() -> String {
 /// Traces straight-alpha RGBA pixels into an SVG document.
 #[wasm_bindgen(js_name = traceSvg, unchecked_return_type = "TraceSvgResult")]
 pub fn trace_svg(
-    #[wasm_bindgen(unchecked_param_type = "Uint8Array | Uint8ClampedArray")] rgba: &[u8],
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array | Uint8ClampedArray")] rgba: Vec<u8>,
     width: u32,
     height: u32,
     #[wasm_bindgen(unchecked_param_type = "TraceOptions | null | undefined")] options: JsValue,
@@ -34,7 +34,7 @@ pub fn trace_svg(
 /// Like `traceSvg`, also returning the palette and the scene geometry.
 #[wasm_bindgen(js_name = traceScene, unchecked_return_type = "TraceSceneResult")]
 pub fn trace_scene(
-    #[wasm_bindgen(unchecked_param_type = "Uint8Array | Uint8ClampedArray")] rgba: &[u8],
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array | Uint8ClampedArray")] rgba: Vec<u8>,
     width: u32,
     height: u32,
     #[wasm_bindgen(unchecked_param_type = "TraceOptions | null | undefined")] options: JsValue,
@@ -46,7 +46,7 @@ pub fn trace_scene(
 
 /// Validates the pixel buffer and the options object.
 fn input(
-    rgba: &[u8],
+    rgba: Vec<u8>,
     width: u32,
     height: u32,
     options: JsValue,
@@ -54,8 +54,8 @@ fn input(
     let raw: Option<options::RawOptions> = serde_wasm_bindgen::from_value(options)
         .map_err(|e| JsValue::from_str(&format!("`options` must be an object: {e}")))?;
     let options = Options::try_from(raw.unwrap_or_default()).map_err(|e| JsValue::from_str(&e))?;
-    let image =
-        Image::new(width, height, rgba.to_vec()).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    // Reuse the allocation wasm-bindgen made when copying the JS array into linear memory.
+    let image = Image::new(width, height, rgba).map_err(|e| JsValue::from_str(&e.to_string()))?;
     Ok((image, options))
 }
 
