@@ -28,6 +28,18 @@ Every boundary between two regions is found once on the pixel-corner lattice, sh
   Fills next to an ink stroke reach under it to its centerline. Primitives are used for untucked single-loop shapes.
 - `cutouts` emits each region as an exact compound path (outer loop + holes, `evenodd`) built from the shared chains, with zero overlap. Renderers show faint conflation seams along shared edges, as with any abutting-shape SVG. Only isolated islands become primitives, so exact shared edges stay exact. Line art is not stroked in this layout.
 
+## Local playground
+
+With Rust and [uv](https://docs.astral.sh/uv/) installed, run this from the repository root:
+
+```powershell
+uv run playground/app.py
+```
+
+Open the local URL printed by Gradio (usually <http://127.0.0.1:7860>). The [Python playground](playground/app.py) builds the release CLI and traces with native Rust and Rayon. The first launch also installs the Python dependencies in an isolated environment. No WASM build is needed.
+
+Load the sample or drop in a raster image. Adjust the settings and drag the divider to compare the original with a rendering of the SVG. The preview fits within 1800 × 1800 pixels and keeps trimmed shapes aligned. **Download SVG** and the copy button under **SVG source** give you the original CLI output. Timings include native image decoding and tracing and exclude preview rendering.
+
 ## WebAssembly
 
 Needs the `wasm32-unknown-unknown` target and [`wasm-pack`](https://github.com/rustwasm/wasm-pack). Build an ES module into `pkg/`:
@@ -45,29 +57,26 @@ const { svg, stats } = traceSvg(data, width, height, { preset: "auto", minify: t
 const { palette, scene } = traceScene(data, width, height, { colors: ["#111827", "#fff"] });
 ```
 
-- Options mirror the CLI flags in camelCase, plus `gradients` and `strokes` to override the preset. Invalid values throw a message string.
+- Options mirror the CLI flags in camelCase. Use booleans for `gradients` and `strokes` to override the preset. Invalid values throw a message string.
 - `scene` holds paint-ordered layers, gradients and path segments in source image pixels. Fill subpaths are closed; items with a `stroke` width are open paths.
 - All types are in the generated `pkg/etch_wasm.d.ts`.
-- Both exports are synchronous. In browsers, call them from a [Web Worker](playground/worker.js) to keep the UI responsive. The portable package above runs on one thread.
+- Both exports are synchronous. In browsers, call them from a Web Worker to keep the UI responsive. The portable package above runs on one thread.
 
-`node results/wasm-test/verify.mjs [image ...]` checks the built bundle. It needs `sharp` and `@resvg/resvg-js`: point `ETCH_HARNESS` at a `package.json` that has them.
+### Threaded WASM and browser tests
 
-### Threaded WASM and playground
-
-The optional `threads` feature enables Etch's Rayon code through [wasm-bindgen-rayon](https://docs.rs/wasm-bindgen-rayon/). The [build script](playground/build.py) builds both `pkg/` and `pkg-threaded/`. Only the threaded build uses nightly to rebuild the Rust standard library with atomics. With Python 3.9+, rustup and wasm-pack installed, run these commands from the repository root:
+The optional `threads` feature enables Rayon through [wasm-bindgen-rayon](https://docs.rs/wasm-bindgen-rayon/). The [build script](crates/etch-wasm/build.py) builds both `pkg/` and `pkg-threaded/`. Only the threaded package requires nightly to rebuild the Rust standard library with atomics. From the repository root:
 
 ```powershell
 rustup target add wasm32-unknown-unknown
 rustup toolchain install nightly-2026-06-01 --profile minimal --component rust-src --target wasm32-unknown-unknown
-python playground/build.py
-python playground/serve.py
+python crates/etch-wasm/build.py
+uvx --from playwright==1.64.1 playwright install chromium
+uv run crates/etch-wasm/test_browser.py
 ```
 
-Open <http://127.0.0.1:8080/playground/>, click **Sample** or open an image, and check **Threads** in the stats. Use <http://127.0.0.1:8080/playground/?threads=1> to force the portable build. On subsequent runs you only need the last command unless the Rust code changed.
+The [Playwright test](crates/etch-wasm/test_browser.py) loads the generated packages into Chromium workers with and without isolation. It checks invalid inputs and compares SVGs, stats, palettes and scene geometry across both builds. It runs independently of the playground and needs no running server.
 
-The playground starts one worker to coordinate traces. On an isolated page with shared memory and multiple logical cores, that worker loads `pkg-threaded/etch_wasm.js`, awaits `init()`, then awaits `initThreadPool(n)` once before tracing. It reuses up to eight Rayon workers. If the environment lacks support, the package is missing, or the pool fails to start within ten seconds, the playground falls back to `pkg/`. The reported time excludes startup and image decoding.
-
-For other hosts, serve both packages (including `pkg-threaded/snippets/`) and the playground from the same origin over HTTPS or localhost. Enable [cross-origin isolation](https://developer.mozilla.org/en-US/docs/Web/API/Window/crossOriginIsolated) with `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`. The included server sets both headers.
+For a threaded browser app, serve both packages (including `pkg-threaded/snippets/`) from the same origin over HTTPS or localhost. Enable [cross-origin isolation](https://developer.mozilla.org/en-US/docs/Web/API/Window/crossOriginIsolated) with `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`. When `crossOriginIsolated` and `SharedArrayBuffer` are available, load `pkg-threaded/etch_wasm.js` in a worker and await `init()` and `initThreadPool(n)` once before tracing. Otherwise, or if pool startup fails, use the portable package in a fresh worker. The host application handles this selection.
 
 ## CLI
 
@@ -94,6 +103,7 @@ cargo build --release -p etch-cli
 | `--bg` | `fill` (backdrop rect, default), `remove` (transparent), `keep` (trace as shapes) |
 | `--layout` | `stacked` (default) or `cutouts` |
 | `--flat` | Solid fills only: no gradients, and no centerline strokes for line art |
+| `--gradients on\|off`, `--strokes on\|off` | Override the preset independently. `--flat` disables both and cutouts never use strokes |
 | `--trim` | Crop the viewBox to the exact bounds of the drawn shapes |
 | `--scale` | Multiply output SVG coordinates and viewBox by a positive factor |
 | `--width` | Scale output SVG proportionally to a target width in pixels (conflicts with `--scale`) |
