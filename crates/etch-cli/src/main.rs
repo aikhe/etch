@@ -47,6 +47,14 @@ struct Cli {
     #[arg(long)]
     flat: bool,
 
+    /// Override the preset's gradient fitting (on or off)
+    #[arg(long, value_parser = parse_toggle)]
+    gradients: Option<bool>,
+
+    /// Override the preset's centerline strokes in stacked mode (on or off)
+    #[arg(long, value_parser = parse_toggle)]
+    strokes: Option<bool>,
+
     /// Crop the SVG viewBox tightly around the visible shapes
     #[arg(long)]
     trim: bool,
@@ -78,6 +86,14 @@ struct Cli {
     /// Print per-stage timings to stderr
     #[arg(short, long)]
     timings: bool,
+}
+
+fn parse_toggle(s: &str) -> Result<bool, String> {
+    match s {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(format!("expected on or off, got `{s}`")),
+    }
 }
 
 fn parse_unit(s: &str) -> Result<f32, String> {
@@ -163,8 +179,8 @@ fn main() -> Result<()> {
         background: cli.bg,
         layout: cli.layout,
         flat: cli.flat,
-        gradients: None,
-        strokes: None,
+        gradients: cli.gradients,
+        strokes: cli.strokes,
         trim: cli.trim,
         max_paths: cli.max_paths,
         seam: cli.seam,
@@ -192,7 +208,7 @@ fn main() -> Result<()> {
                         out.timings.iter().map(|(name, d)| format!("{name} {}", ms(*d))).collect();
                     let s = &out.stats;
                     eprintln!(
-                        "{}: decode {}, {}, total {} | {:?} {}x{} colors {} regions {} paths {} cubic {} line {}",
+                        "{}: decode {}, {}, total {} | {:?} {}x{} colors {} regions {} paths {} cubic {} line {} gradients {}",
                         input.display(),
                         ms(decoded),
                         stages.join(", "),
@@ -205,6 +221,7 @@ fn main() -> Result<()> {
                         s.paths,
                         s.cubics,
                         s.lines,
+                        s.gradients,
                     );
                 }
                 Ok(())
@@ -315,6 +332,16 @@ mod tests {
             "{}",
             &out.svg[..out.svg.len().min(200)]
         );
+    }
+
+    #[test]
+    fn cli_paint_overrides() {
+        let cli = Cli::try_parse_from(["etch", "a.png"]).unwrap();
+        assert_eq!((cli.gradients, cli.strokes), (None, None));
+        let cli = Cli::try_parse_from(["etch", "--gradients", "on", "--strokes", "off", "a.png"])
+            .unwrap();
+        assert_eq!((cli.gradients, cli.strokes), (Some(true), Some(false)));
+        assert!(Cli::try_parse_from(["etch", "--strokes", "yes", "a.png"]).is_err());
     }
 
     #[test]
