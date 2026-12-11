@@ -81,8 +81,11 @@ export interface Stop {
 
 export type Gradient =
   | { kind: "linear"; from: Point; to: Point; stops: Stop[] }
-  /** The unit circle maps to the ellipse `center + u * axes[0] + v * axes[1]`. */
-  | { kind: "radial"; center: Point; axes: [Point, Point]; stops: Stop[] };
+  /**
+   * The unit circle maps to the ellipse `center + u * axes[0] + v * axes[1]`. `focus`, where
+   * offset 0 sits, is in those unit circle coordinates (SVG `fx`/`fy`); absent means the center.
+   */
+  | { kind: "radial"; center: Point; axes: [Point, Point]; focus?: Point; stops: Stop[] };
 
 export interface Layer {
   paint: Paint;

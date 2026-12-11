@@ -152,12 +152,20 @@ enum GradientDto {
     Radial {
         center: Point,
         axes: [Point; 2],
+        /// In unit circle coordinates, so unscaled; omitted for concentric gradients.
+        #[serde(skip_serializing_if = "is_zero_focus")]
+        focus: Point,
         stops: Vec<StopDto>,
     },
 }
 
+fn is_zero_focus(p: &Point) -> bool {
+    *p == [0.0; 2]
+}
+
 impl GradientDto {
     fn new(gradient: &Gradient, scale: ToSource) -> Self {
+        debug_assert!(gradient.offsets_valid(), "{:?}", gradient.stops);
         let stops = gradient
             .stops
             .iter()
@@ -172,9 +180,14 @@ impl GradientDto {
                 to: scale.point(to),
                 stops,
             },
-            Geometry::Radial { center, axes } => Self::Radial {
+            Geometry::Radial {
+                center,
+                axes,
+                focus,
+            } => Self::Radial {
                 center: scale.point(center),
                 axes: axes.map(|a| scale.point(a)),
+                focus: focus.map(f64::from),
                 stops,
             },
         }
@@ -356,8 +369,17 @@ mod tests {
                     geometry: Geometry::Radial {
                         center: [4.0, 8.0],
                         axes: [[2.0, 0.0], [0.0, 6.0]],
+                        focus: [0.0; 2],
                     },
                     stops: vec![stop(0.5, [1.0, 2.0, 3.0])],
+                },
+                Gradient {
+                    geometry: Geometry::Radial {
+                        center: [4.0, 8.0],
+                        axes: [[2.0, 0.0], [0.0, 6.0]],
+                        focus: [0.25, -0.5],
+                    },
+                    stops: vec![stop(0.0, [1.0, 2.0, 3.0]), stop(1.0, [4.0, 5.0, 6.0])],
                 },
             ],
             palette: vec![[255, 128, 0]],
@@ -384,6 +406,16 @@ mod tests {
                         "center": [10.0, 20.0],
                         "axes": [[5.0, 0.0], [0.0, 15.0]],
                         "stops": [{ "offset": 0.5, "color": "#010203" }]
+                    },
+                    {
+                        "kind": "radial",
+                        "center": [10.0, 20.0],
+                        "axes": [[5.0, 0.0], [0.0, 15.0]],
+                        "focus": [0.25, -0.5],
+                        "stops": [
+                            { "offset": 0.0, "color": "#010203" },
+                            { "offset": 1.0, "color": "#040506" }
+                        ]
                     }
                 ],
                 "layers": [

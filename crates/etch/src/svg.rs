@@ -921,6 +921,7 @@ impl SvgFmt {
 /// Writes gradient `k` in user space. Bounding-box units would hinge on how a renderer
 /// measures cubic bounds (tight in browsers, control points in resvg).
 fn write_gradient(out: &mut String, k: usize, g: &Gradient, fmt: &SvgFmt) {
+    debug_assert!(g.offsets_valid(), "gradient {k}: {:?}", g.stops);
     let n = |v: f32| fmt.num(v);
     match g.geometry {
         Geometry::Linear { from, to } => {
@@ -936,12 +937,23 @@ fn write_gradient(out: &mut String, k: usize, g: &Gradient, fmt: &SvgFmt) {
         Geometry::Radial {
             center,
             axes: [a, b],
+            focus,
         } => {
-            // The unit circle maps onto the ellipse through gradientTransform.
+            // The unit circle maps onto the ellipse through gradientTransform, so the focus,
+            // already in unit circle coordinates, is written unscaled.
             let m = [a[0], a[1], b[0], b[1], center[0], center[1]];
+            let focal = if focus == [0.0; 2] {
+                String::new()
+            } else {
+                format!(
+                    r#" fx="{}" fy="{}""#,
+                    fmt_frac(focus[0]),
+                    fmt_frac(focus[1])
+                )
+            };
             let _ = write!(
                 out,
-                r#"<radialGradient id="g{k}" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="matrix({})">"#,
+                r#"<radialGradient id="g{k}" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1"{focal} gradientTransform="matrix({})">"#,
                 m.map(n).join(" ")
             );
         }
@@ -1228,6 +1240,25 @@ mod tests {
         assert_eq!(fmt_fixed(1, 4), ".0001");
         assert_eq!(fmt_fixed(1250, 4), ".125");
         assert_eq!(fmt_fixed(10_000, 4), "1");
+    }
+
+    #[test]
+    fn focal_radials_write_fx_and_fy_unscaled() {
+        let radial = |focus| Gradient {
+            geometry: Geometry::Radial {
+                center: [10.0, 20.0],
+                axes: [[30.0, 0.0], [0.0, 40.0]],
+                focus,
+            },
+            stops: Vec::new(),
+        };
+        let written = |focus| {
+            let mut out = String::new();
+            write_gradient(&mut out, 0, &radial(focus), &SvgFmt::new(2.0, 2, false));
+            out
+        };
+        assert!(written([0.25, -0.5]).contains(r#" r="1" fx=".25" fy="-.5" "#));
+        assert!(!written([0.0; 2]).contains("fx="));
     }
 
     fn curve(start: P, segs: &[Seg]) -> Curve {
