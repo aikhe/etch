@@ -30,13 +30,16 @@ LAYOUT = """
 #svg-source textarea { font-family: var(--font-mono); }
 #stage .slider-wrap, #stage img.preview { height: 100%; max-height: none !important; }
 #stage img.preview { width: 100%; object-fit: contain; }
+#source, #stage, #workspace img { border-radius: 0; }
 #workspace .form { background: transparent; border: 0; box-shadow: none; }
 #workspace .top-panel { border: 0; box-shadow: none; }
 #workspace .top-panel button::after { display: none; }
-#settings .form { gap: 12px; }
+#settings { container-type: inline-size; flex-wrap: nowrap; gap: 15px; scrollbar-width: thin; }
+#settings > * { flex-shrink: 0; }
+#settings .form { gap: 16px; }
 #settings .form > * { border: 0; }
 
-/* Keep Gradio's native upload, paste, fullscreen and clear actions in one row. */
+/* Open image handles file selection. Keep paste, fullscreen and clear below the image. */
 #source .image-container {
     display: flex; flex-flow: row wrap; justify-content: center; column-gap: 6px;
 }
@@ -44,9 +47,11 @@ LAYOUT = """
     order: -1; flex: 0 0 100%; height: calc(100% - 36px); min-height: 0;
 }
 #source .source-selection, #source .top-panel { display: contents; }
-#source :is(.source-selection, .top-panel) button {
+#source:not(.fullscreen) img { object-fit: contain; }
+#source .source-selection button, #source .top-panel button {
     display: grid; place-items: center; width: 32px; height: 32px; margin: 0; border: 0;
 }
+#source .source-selection button[aria-label="Upload file"] { display: none; }
 #source .top-panel button { order: 1; }
 #source :is(.source-selection, .top-panel) svg { width: 17px; height: 17px; }
 #source button[aria-label="Remove Image"] > div { display: none; }
@@ -56,9 +61,14 @@ LAYOUT = """
 }
 
 #precision :is(.tab-like-container, .min_value, .max_value) { display: none; }
-#precision-scale p { display: flex; justify-content: space-between; margin: 0; }
+#precision .slider_input_container { padding: 0 3px 7px; }
+#precision-scale { margin-top: -10px; }
+#precision-scale p { display: flex; justify-content: space-between; margin: 0 3px; }
 #precision-scale strong { width: 18px; text-align: center; font: 12px system-ui; }
 
+@media (min-width: 761px) and (max-height: 820px) {
+    #settings { gap: 10px; }
+}
 @media (max-width: 760px) {
     #workspace { height: auto; flex-direction: column; padding: 12px; gap: 20px; }
     #settings, #viewer { width: 100%; height: auto; overflow: visible; }
@@ -204,7 +214,7 @@ def theme():
     palette = gr.themes.Monochrome(
         font=["system-ui", "sans-serif"],
         font_mono=["ui-monospace", "monospace"],
-        radius_size="md",
+        radius_size="lg",
         spacing_size="md",
     ).set(
         background_fill_primary_dark="#0e0e0e",
@@ -221,7 +231,9 @@ def theme():
         input_background_fill_dark="#202020",
         input_shadow_dark="none",
         input_padding="7px 9px",
+        input_radius="10px",
         button_border_width="0px",
+        button_large_radius="12px",
         button_large_padding="8px 12px",
         button_large_text_size="13px",
         button_large_text_weight="500",
@@ -272,7 +284,8 @@ def playground(folder):
                     format="png",
                     sources=["upload", "clipboard"],
                     placeholder="Drop an image here",
-                    height=146,
+                    # Fit the sample's 640 × 440 aspect ratio plus the action row.
+                    height="calc(min(68.75cqw, 250px) + 36px)",
                     interactive=True,
                     elem_id="source",
                 )
@@ -308,10 +321,8 @@ def playground(folder):
 
             with gr.Column(min_width=0, elem_id="viewer"):
                 with gr.Row(elem_id="toolbar"):
-                    with gr.Column(scale=3, min_width=254), gr.Row():
-                        gr.Markdown("### Original ↔ SVG")
-                        with gr.Column(scale=0, min_width=138):
-                            checker = gr.Checkbox(label="Checkerboard", value=True, container=False)
+                    with gr.Column(scale=3, min_width=138):
+                        checker = gr.Checkbox(label="Checkerboard", value=True, container=False)
                     with gr.Column(scale=1, min_width=250), gr.Row():
                         copy = gr.Button("Copy SVG", interactive=False, min_width=100)
                         download = gr.DownloadButton(
