@@ -208,19 +208,6 @@ pub fn fit_budget(r: Raster, budget: usize) -> (Raster, f32) {
 /// Separable box-area resampling on premultiplied color, exact for fractional footprints.
 pub fn area_resize(r: &Raster, dw: usize, dh: usize) -> Raster {
     let (sw, sh) = (r.width, r.height);
-    // Premultiplied RGBA in f32.
-    let src: Vec<[f32; 4]> = r
-        .rgb
-        .iter()
-        .zip(&r.opaque)
-        .map(|(c, &o)| {
-            if o {
-                [c[0] as f32, c[1] as f32, c[2] as f32, 1.0]
-            } else {
-                [0.0; 4]
-            }
-        })
-        .collect();
     let weights = |s: usize, d: usize| -> Vec<Vec<(usize, f32)>> {
         let ratio = s as f64 / d as f64;
         (0..d)
@@ -245,9 +232,14 @@ pub fn area_resize(r: &Raster, dw: usize, dh: usize) -> Raster {
     par::chunks_mut(&mut horiz, dw, |y, row| {
         for (x, o) in row.iter_mut().enumerate() {
             for &(k, t) in &wx[x] {
-                let p = src[y * sw + k];
-                for c in 0..4 {
-                    o[c] += p[c] * t;
+                // Premultiply on demand instead of expanding the entire input to float RGBA.
+                let i = y * sw + k;
+                if r.opaque[i] {
+                    let p = r.rgb[i];
+                    for c in 0..3 {
+                        o[c] += p[c] as f32 * t;
+                    }
+                    o[3] += t;
                 }
             }
         }
@@ -452,6 +444,15 @@ mod tests {
         let (half, s) = fit_budget(raster(100, 50, |_, _| [10, 20, 30]), 1250);
         assert_eq!((half.width, half.height, s), (50, 25, 2.0));
         assert!(half.rgb.iter().all(|&c| c == [10, 20, 30]));
+    }
+
+    #[test]
+    fn area_resize_ignores_hidden_rgb_at_fractional_edges() {
+        let mut r = raster(3, 2, |x, _| if x == 0 { [30, 60, 90] } else { [255, 0, 0] });
+        r.opaque = vec![true, false, false, true, false, false];
+        let small = area_resize(&r, 2, 1);
+        assert_eq!(small.opaque, [true, false]);
+        assert_eq!(small.rgb, [[30, 60, 90], [0; 3]]);
     }
 
     #[test]

@@ -1,19 +1,24 @@
-// Traces off the main thread. Receives `{ rgba, width, height, options }` and replies with
-// `{ svg, stats, elapsedMs }`, or `{ error, fatal }`.
+// One coordinator per playground. The threaded module starts its Rayon pool here
+// so synchronous trace calls and waits for parallel work stay off the UI thread.
+async function start() {
+  const threads = Number(new URL(self.location.href).searchParams.get("threads"));
+  const engine = threads > 1
+    ? await import("../pkg-threaded/etch_wasm.js")
+    : await import("../pkg/etch_wasm.js");
+  await engine.default();
+  if (threads > 1) await engine.initThreadPool(threads);
 
-import init, { traceSvg } from "../pkg/etch_wasm.js";
+  self.onmessage = ({ data: { rgba, width, height, options } }) => {
+    try {
+      const started = performance.now();
+      const { svg, stats } = engine.traceSvg(new Uint8Array(rgba), width, height, options);
+      self.postMessage({ svg, stats, elapsedMs: performance.now() - started });
+    } catch (error) {
+      // Bad input throws a string. A trap leaves the instance unusable.
+      self.postMessage({ error: String(error), fatal: typeof error !== "string" });
+    }
+  };
+  self.postMessage({ ready: true });
+}
 
-// Awaited per message: a message sent while the module is still loading must not be dropped.
-const ready = init();
-
-self.onmessage = async ({ data: { rgba, width, height, options } }) => {
-  try {
-    await ready;
-    const started = performance.now();
-    const { svg, stats } = traceSvg(new Uint8Array(rgba), width, height, options);
-    self.postMessage({ svg, stats, elapsedMs: performance.now() - started });
-  } catch (error) {
-    // The engine throws strings for bad input; anything else leaves the instance unusable.
-    self.postMessage({ error: String(error), fatal: typeof error !== "string" });
-  }
-};
+start().catch((error) => self.postMessage({ error: String(error), fatal: true }));

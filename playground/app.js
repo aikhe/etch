@@ -13,25 +13,64 @@ let source = null;
 /** The latest SVG traced from `source`. */
 let svg = "";
 
-let worker = startWorker();
+const canShare = self.crossOriginIsolated && typeof SharedArrayBuffer !== "undefined";
+const single = new URLSearchParams(location.search).get("threads") === "1";
+// Limit the memory and startup cost of a pool on machines with many logical cores.
+let threads = canShare && !single ? Math.min(navigator.hardwareConcurrency || 1, 8) : 1;
+let worker;
+let ready = false;
 /** The source being traced, or null when the worker is idle. */
 let tracing = null;
-/** Settings or source changed while the worker was busy. */
+/** A trace was requested while the worker was starting or busy. */
 let stale = false;
 
 function startWorker() {
-  const next = new Worker(new URL("worker.js", import.meta.url), { type: "module" });
-  next.onmessage = ({ data }) => finish(data);
-  next.onerror = () => {
+  ready = false;
+  const url = new URL("worker.js", import.meta.url);
+  url.searchParams.set("threads", threads);
+  const next = new Worker(url, { type: "module" });
+  worker = next;
+  // A blocked nested worker can leave initThreadPool pending forever. Terminate
+  // its parent too, so a partially started pool cannot outlive the fallback.
+  const timeout = threads > 1 ? setTimeout(() => failed("Pool startup timed out"), 10000) : null;
+  function failed(reason) {
+    if (worker !== next) return;
+    clearTimeout(timeout);
+    next.terminate();
     tracing = null;
-    setStatus("Could not load the engine. Build pkg/ and serve the repository root.");
+    if (threads > 1) {
+      console.warn("Etch is falling back to one thread.", reason);
+      threads = 1;
+      startWorker();
+      trace();
+    } else {
+      worker = null;
+      setStatus("Could not load the engine. Run python playground/build.py and reload.");
+    }
+  }
+  next.onerror = (event) => failed(event.message);
+  next.onmessage = ({ data }) => {
+    if (worker !== next) return;
+    if (data.ready) {
+      clearTimeout(timeout);
+      ready = true;
+      if (stale) trace();
+    } else if (!ready || (data.fatal && threads > 1)) {
+      failed(data.error);
+    } else {
+      finish(data);
+    }
   };
-  return next;
 }
 
 /** Runs one trace at a time; changes made meanwhile collapse into a single follow-up. */
 function trace() {
-  if (!source) return;
+  if (!source || !worker) return;
+  if (!ready) {
+    stale = true;
+    setStatus("Loading engine…");
+    return;
+  }
   if (tracing) {
     stale = true;
     return;
@@ -51,7 +90,7 @@ function finish(reply) {
   if ("error" in reply) {
     if (reply.fatal) {
       worker.terminate();
-      worker = startWorker();
+      startWorker();
     }
     setStatus(reply.error);
   } else if (current) {
@@ -112,6 +151,7 @@ function showStats({ stats, elapsedMs }) {
   const bytes = new Blob([svg]).size;
   const entries = [
     ["Time", `${Math.round(elapsedMs)} ms`],
+    ["Threads", threads],
     ["SVG", `${(bytes / 1024).toFixed(1)} KB`],
     ["Preset", stats.preset],
     ["Colors", stats.colors],
@@ -293,3 +333,4 @@ $("download").addEventListener("click", () => {
 });
 
 syncControls();
+startWorker();

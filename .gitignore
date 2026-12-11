@@ -2,3 +2,4 @@
 /results/**/*.png
 /scratch
 /pkg
+/pkg-threaded
