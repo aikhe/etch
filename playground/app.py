@@ -5,6 +5,7 @@
 """Local raster-to-SVG playground. Run with `uv run playground/app.py`."""
 
 import os
+import re
 import subprocess
 from functools import partial
 from io import BytesIO
@@ -19,13 +20,61 @@ ROOT = Path(__file__).resolve().parents[1]
 TARGET = ROOT / os.environ.get("CARGO_TARGET_DIR", "target")
 ETCH = TARGET / "release" / ("etch.exe" if os.name == "nt" else "etch")
 
+# Gradio's theme controls colors and typography. Scope layout overrides to this playground.
+LAYOUT = """
+.main.fillable:has(#workspace) { padding: 0; }
+#workspace { height: 100dvh; padding: 16px 20px; gap: 28px; flex-wrap: nowrap; }
+#settings, #viewer { height: 100%; min-height: 0; overflow-y: auto; }
+#viewer { display: grid; grid-template: auto minmax(160px, 1fr) auto auto / minmax(0, 1fr); }
+#toolbar, #toolbar .row { align-items: center; }
+#svg-source textarea { font-family: var(--font-mono); }
+#stage .slider-wrap, #stage img.preview { height: 100%; max-height: none !important; }
+#stage img.preview { width: 100%; object-fit: contain; }
+#workspace .form { background: transparent; border: 0; box-shadow: none; }
+#workspace .top-panel { border: 0; box-shadow: none; }
+#workspace .top-panel button::after { display: none; }
+#settings .form { gap: 12px; }
+#settings .form > * { border: 0; }
+
+/* Keep Gradio's native upload, paste, fullscreen and clear actions in one row. */
+#source .image-container {
+    display: flex; flex-flow: row wrap; justify-content: center; column-gap: 6px;
+}
+#source .upload-container.reduced-height {
+    order: -1; flex: 0 0 100%; height: calc(100% - 36px); min-height: 0;
+}
+#source .source-selection, #source .top-panel { display: contents; }
+#source :is(.source-selection, .top-panel) button {
+    display: grid; place-items: center; width: 32px; height: 32px; margin: 0; border: 0;
+}
+#source .top-panel button { order: 1; }
+#source :is(.source-selection, .top-panel) svg { width: 17px; height: 17px; }
+#source button[aria-label="Remove Image"] > div { display: none; }
+#source button[aria-label="Remove Image"]::before {
+    content: ""; width: 16px; height: 16px; background: currentColor;
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+
+#precision :is(.tab-like-container, .min_value, .max_value) { display: none; }
+#precision-scale p { display: flex; justify-content: space-between; margin: 0; }
+#precision-scale strong { width: 18px; text-align: center; font: 12px system-ui; }
+
+@media (max-width: 760px) {
+    #workspace { height: auto; flex-direction: column; padding: 12px; gap: 20px; }
+    #settings, #viewer { width: 100%; height: auto; overflow: visible; }
+    #viewer { order: -1; grid-template-rows: auto min(70vw, 55dvh) auto auto; }
+}
+"""
+
 
 def sample():
     """Flat shapes, shaded sky and fine lines for trying the different presets."""
     sky = Image.linear_gradient("L").resize((640, 440))
     image = ImageOps.colorize(sky, "#1d3557", "#f1a66a")
     pen = ImageDraw.Draw(image)
-    pen.ellipse((385, 50, 525, 190), "#ffcb47")
+    glow = Image.radial_gradient("L").resize((140, 140))
+    sun = ImageOps.colorize(glow, "#fff7d6", "#ffb703", whitepoint=180)
+    image.paste(sun, (385, 50), glow.point(lambda v: 255 if v < 180 else 0))
     pen.polygon([(0, 330), (150, 170), (290, 330)], "#457b9d")
     pen.polygon([(130, 340), (330, 140), (540, 340)], "#2a5674")
     pen.polygon([(295, 175), (330, 140), (367, 175), (338, 168), (325, 181)], "#f1faee")
@@ -52,11 +101,11 @@ def comparison(source, svg, checker):
     png = svg_to_bytes(svg_string=preview, skip_system_fonts=True)
     rendered = Image.open(BytesIO(png)).convert("RGBA")
     if checker and any(im.getextrema()[3][0] < 255 for im in (original, rendered)):
-        board = Image.new("RGBA", original.size, "#f8fafc")
+        board = Image.new("RGBA", original.size, "#222222")
         pen = ImageDraw.Draw(board)
         for y in range(0, board.height, 12):
             for x in range(y % 24, board.width, 24):
-                pen.rectangle((x, y, x + 11, y + 11), fill="#dce3eb")
+                pen.rectangle((x, y, x + 11, y + 11), fill="#333333")
         return Image.alpha_composite(board, original), Image.alpha_composite(board, rendered)
     return original, rendered
 
@@ -78,7 +127,7 @@ def trace(
     checker,
 ):
     if not source:
-        return None, "", None, "", ""
+        return empty_result("Choose an image or load the sample to start.")
     cmd = [
         str(ETCH),
         "--timings",
@@ -110,105 +159,197 @@ def trace(
     run = subprocess.run([*cmd, "--", source], check=False, capture_output=True)
     report = run.stderr.decode("utf-8", errors="replace").strip()
     if run.returncode:
-        return None, "Trace failed. " + report, None, "", ""
+        if "--colors" in report:
+            return empty_result("Set Max colors to auto, a number from 2 to 256, or a hex palette.")
+        return empty_result("Couldn’t trace this image. Try another raster file or reset settings.")
 
     svg = run.stdout.decode("utf-8")
     images = comparison(source, svg, checker)
     # Keep downloads distinct across tabs and successive traces of the same image.
     output = Path(mkdtemp(dir=folder)) / Path(source).with_suffix(".svg").name
     output.write_bytes(run.stdout)
-    summary = report.rsplit("total ", 1)[-1].replace(" | ", " · ")
-    for field in ("colors", "regions", "paths", "gradients", "cubic", "line"):
-        summary = summary.replace(f" {field} ", f" · {field} ")
-    return images, f"{len(run.stdout) / 1024:.1f} KiB · {summary}", output, svg, svg
+    return (
+        images,
+        trace_summary(report, len(run.stdout)),
+        gr.update(value=output, interactive=True),
+        svg,
+        svg,
+        gr.update(value="Copy SVG", interactive=True),
+    )
+
+
+def empty_result(message):
+    disabled = gr.update(value=None, interactive=False)
+    return None, message, disabled, "", "", gr.update(value="Copy SVG", interactive=False)
+
+
+def trace_summary(report, size):
+    # Keep the compact readout useful even if the CLI timing format changes.
+    summary = f"**{size / 1024:.1f} KiB** SVG"
+    match = re.search(r"total ([0-9.]+)ms \| (\w+) (\d+)x(\d+) (.+)$", report)
+    if not match:
+        return summary
+    ms, preset, width, height, counts = match.groups()
+    metrics = dict(re.findall(r"(\w+) (\d+)", counts))
+    parts = [preset, f"{width} × {height}", f"**{float(ms):.0f} ms**", summary]
+    parts.extend(
+        f"**{metrics[key]}** {key}"
+        for key in ("colors", "paths", "gradients")
+        if int(metrics.get(key, 0))
+    )
+    return "  ·  ".join(parts)
+
+
+def theme():
+    palette = gr.themes.Monochrome(
+        font=["system-ui", "sans-serif"],
+        font_mono=["ui-monospace", "monospace"],
+        radius_size="md",
+        spacing_size="md",
+    ).set(
+        background_fill_primary_dark="#0e0e0e",
+        background_fill_secondary_dark="#0e0e0e",
+        block_background_fill_dark="#0e0e0e",
+        block_border_color_dark="transparent",
+        block_border_width="0px",
+        block_shadow_dark="none",
+        block_padding="0px",
+        block_label_text_size="13px",
+        block_title_text_size="13px",
+        block_title_text_weight="400",
+        block_title_text_color_dark="#bdbdbd",
+        input_background_fill_dark="#202020",
+        input_shadow_dark="none",
+        input_padding="7px 9px",
+        button_border_width="0px",
+        button_large_padding="8px 12px",
+        button_large_text_size="13px",
+        button_large_text_weight="500",
+        button_primary_background_fill_dark="#eeeeee",
+        button_primary_text_color_dark="#111111",
+        button_primary_background_fill_hover_dark="#ffffff",
+        button_primary_text_color_hover_dark="#111111",
+        button_secondary_background_fill_dark="#282828",
+        button_secondary_background_fill_hover_dark="#383838",
+        button_secondary_text_color_dark="#eeeeee",
+        button_secondary_text_color_hover_dark="#ffffff",
+        slider_color_dark="#eee",
+        layout_gap="10px",
+    )
+    # Use the same dark palette regardless of the browser's preferred color scheme.
+    return palette.set(
+        **{
+            name.removesuffix("_dark"): value
+            for name, value in vars(palette).items()
+            if name.endswith("_dark") and value is not None
+        }
+    )
+
+
+def select(label, options, value="auto", **kwargs):
+    return gr.Dropdown(
+        options,
+        label=label,
+        value=value,
+        min_width=106,
+        filterable=kwargs.get("allow_custom_value", False),
+        **kwargs,
+    )
 
 
 def playground(folder):
-    with gr.Blocks(title="Etch", analytics_enabled=False, delete_cache=(3600, 3600)) as app:
-        gr.Markdown("# Etch")
-        with gr.Row():
-            with gr.Column(scale=1, min_width=300):
+    with gr.Blocks(
+        title="Etch", fill_width=True, analytics_enabled=False, delete_cache=(3600, 3600)
+    ) as app:
+        with gr.Row(elem_id="workspace"):
+            with gr.Column(scale=0, min_width=250, elem_id="settings"):
+                gr.Markdown("## Etch")
                 source = gr.Image(
                     value=sample(),
-                    label="Source",
+                    show_label=False,
                     type="filepath",
                     image_mode=None,
                     format="png",
                     sources=["upload", "clipboard"],
-                    height=165,
+                    placeholder="Drop an image here",
+                    height=146,
                     interactive=True,
+                    elem_id="source",
                 )
                 with gr.Row():
-                    example = gr.Button("Load sample", min_width=110)
-                    submit = gr.Button("Trace", variant="primary", min_width=110)
-                with gr.Row():
-                    preset = gr.Dropdown(
-                        ["auto", "icon", "lineart", "cel", "shaded", "photo"],
-                        value="auto",
-                        label="Preset",
-                        min_width=120,
+                    upload = gr.UploadButton(
+                        "Open image", variant="primary", file_types=["image"], min_width=110
                     )
-                    detail = gr.Dropdown(
-                        ["low", "normal", "high", "ultra"],
-                        value="normal",
-                        label="Detail",
-                        min_width=120,
-                    )
+                    example = gr.Button("Sample", min_width=80)
                 with gr.Row():
-                    colors = gr.Dropdown(
+                    preset = select("Preset", ["auto", "icon", "lineart", "cel", "shaded", "photo"])
+                    detail = select("Detail", ["low", "normal", "high", "ultra"], "normal")
+                with gr.Row():
+                    colors = select(
+                        "Max colors",
                         ["auto", "2", "4", "8", "16", "32", "64", "128", "256"],
-                        value="auto",
                         allow_custom_value=True,
-                        label="Max colors",
-                        min_width=120,
                     )
-                    smooth = gr.Dropdown(
-                        ["auto", *(str(i / 20) for i in range(21))],
-                        value="auto",
-                        label="Smoothing",
-                        min_width=120,
-                    )
+                    smooth = select("Smoothing", ["auto", *(str(i / 20) for i in range(21))])
                 with gr.Row():
-                    layout = gr.Dropdown(
-                        ["stacked", "cutouts"], value="stacked", label="Layout", min_width=120
-                    )
-                    background = gr.Dropdown(
-                        ["fill", "remove", "keep"], value="fill", label="Background", min_width=120
-                    )
+                    layout = select("Layout", ["stacked", "cutouts"], "stacked")
+                    background = select("Background", ["fill", "remove", "keep"], "fill")
                 with gr.Row():
-                    gradients = gr.Dropdown(
-                        ["auto", "on", "off"], value="auto", label="Gradients", min_width=120
-                    )
-                    strokes = gr.Dropdown(
-                        ["auto", "on", "off"], value="auto", label="Strokes", min_width=120
-                    )
-                precision = gr.Slider(0, 4, step=1, value=2, label="Decimal places")
+                    gradients = select("Gradients", ["auto", "on", "off"])
+                    strokes = select("Strokes", ["auto", "on", "off"])
+                precision = gr.Slider(
+                    0, 4, step=1, value=2, label="Precision", buttons=[], elem_id="precision"
+                )
+                gr.Markdown("**0** **1** **2** **3** **4**", elem_id="precision-scale")
                 with gr.Row():
-                    minify = gr.Checkbox(label="Minify", min_width=100)
-                    trim = gr.Checkbox(label="Trim", min_width=100)
-            with gr.Column(scale=3):
+                    minify = gr.Checkbox(label="Minify SVG", min_width=100)
+                    trim = gr.Checkbox(label="Trim canvas", min_width=100)
+                reset = gr.Button("Reset settings")
+
+            with gr.Column(min_width=0, elem_id="viewer"):
+                with gr.Row(elem_id="toolbar"):
+                    with gr.Column(scale=3, min_width=254), gr.Row():
+                        gr.Markdown("### Original ↔ SVG")
+                        with gr.Column(scale=0, min_width=138):
+                            checker = gr.Checkbox(label="Checkerboard", value=True, container=False)
+                    with gr.Column(scale=1, min_width=250), gr.Row():
+                        copy = gr.Button("Copy SVG", interactive=False, min_width=100)
+                        download = gr.DownloadButton(
+                            "Download SVG", interactive=False, min_width=130
+                        )
                 images = gr.ImageSlider(
-                    label="Original / SVG",
+                    show_label=False,
                     interactive=False,
                     format="png",
-                    height=490,
+                    height="100%",
+                    elem_id="stage",
                     buttons=["fullscreen"],
                 )
-                with gr.Row():
-                    checker = gr.Checkbox(label="Checkerboard", value=True, scale=1)
-                    download = gr.DownloadButton("Download SVG", variant="primary", scale=2)
-                stats = gr.Textbox(label="Native trace", interactive=False)
-                with gr.Accordion("SVG source", open=False):
+                stats = gr.Markdown(elem_id="stats")
+                with gr.Accordion("SVG source", open=False, elem_id="svg-source"):
                     code = gr.Textbox(
                         show_label=False, interactive=False, lines=6, max_lines=12, buttons=["copy"]
                     )
 
+        upload.upload(lambda path: path, inputs=upload, outputs=source)
+        # Clipboard access belongs to the browser, inside the user's click gesture.
+        copy.click(
+            fn=None,
+            inputs=code,
+            outputs=copy,
+            queue=False,
+            js="""async (svg) => {
+                if (!svg) return "Copy SVG";
+                try {
+                    await navigator.clipboard.writeText(svg);
+                    return "Copied!";
+                } catch {
+                    return "Copy failed";
+                }
+            }""",
+        )
         example.click(sample, outputs=source)
-        # Only render SVG produced by Etch, never text submitted by the browser.
-        last_svg = gr.State("")
-        checker.change(comparison, inputs=[source, last_svg, checker], outputs=images)
-        controls = [
-            source,
+        settings = [
             preset,
             detail,
             colors,
@@ -221,13 +362,19 @@ def playground(folder):
             minify,
             trim,
         ]
+        defaults = [control.value for control in settings]
+        reset.click(lambda: defaults, outputs=settings)
+        # Only render SVG produced by Etch, never text submitted by the browser.
+        last_svg = gr.State("")
+        checker.change(comparison, inputs=[source, last_svg, checker], outputs=images)
         gr.on(
-            triggers=[app.load, submit.click, *(control.change for control in controls)],
+            triggers=[app.load, source.change, *(control.change for control in settings)],
             fn=partial(trace, folder),
-            inputs=[*controls, checker],
-            outputs=[images, stats, download, code, last_svg],
+            inputs=[source, *settings, checker],
+            outputs=[images, stats, download, code, last_svg, copy],
             trigger_mode="always_last",
             concurrency_limit=1,
+            show_progress="minimal",
         )
     return app
 
@@ -241,5 +388,6 @@ if __name__ == "__main__":
             server_name="127.0.0.1",
             share=False,
             footer_links=[],
-            theme=gr.themes.Soft(primary_hue="teal", neutral_hue="slate"),
+            theme=theme(),
+            css=LAYOUT,
         )

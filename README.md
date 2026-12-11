@@ -38,7 +38,9 @@ uv run playground/app.py
 
 Open the local URL printed by Gradio (usually <http://127.0.0.1:7860>). The [Python playground](playground/app.py) builds the release CLI and traces with native Rust and Rayon. The first launch also installs the Python dependencies in an isolated environment. No WASM build is needed.
 
-Load the sample or drop in a raster image. Adjust the settings and drag the divider to compare the original with a rendering of the SVG. The preview fits within 1800 × 1800 pixels and keeps trimmed shapes aligned. **Download SVG** and the copy button under **SVG source** give you the original CLI output. Timings include native image decoding and tracing and exclude preview rendering.
+Choose **Open image** or use the clipboard button below the thumbnail. On narrow screens the controls sit below the preview. Changes trace automatically. **Precision** sets the number of decimal places in SVG coordinates (0–4). **Reset settings** restores the defaults and keeps your image.
+
+Drag the divider to compare the original and the rendered SVG. The preview fits within 1800 × 1800 pixels and keeps trimmed shapes aligned. **Copy SVG** and **Download SVG** give you the original CLI output. Timings include native image decoding and tracing and exclude preview rendering.
 
 ## WebAssembly
 
