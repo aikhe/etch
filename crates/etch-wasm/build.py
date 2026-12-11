@@ -5,7 +5,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 NIGHTLY = "nightly-2026-06-01"
 # Rayon workers import the same shared memory. wasm-bindgen uses the TLS exports
 # to give each worker its own thread-local storage.
