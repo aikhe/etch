@@ -10,6 +10,9 @@ use wasm_bindgen::prelude::*;
 
 use output::{SceneResult, SvgResult};
 
+#[cfg(all(feature = "threads", target_arch = "wasm32"))]
+pub use wasm_bindgen_rayon::init_thread_pool;
+
 #[wasm_bindgen(typescript_custom_section)]
 const TYPES: &'static str = include_str!("types.d.ts");
 
