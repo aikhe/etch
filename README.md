@@ -48,17 +48,26 @@ const { palette, scene } = traceScene(data, width, height, { colors: ["#111827",
 - Options mirror the CLI flags in camelCase, plus `gradients` and `strokes` to override the preset. Invalid values throw a message string.
 - `scene` holds paint-ordered layers, gradients and path segments in source image pixels. Fill subpaths are closed; items with a `stroke` width are open paths.
 - All types are in the generated `pkg/etch_wasm.d.ts`.
-- Tracing is synchronous and single-threaded, so call it from a Web Worker.
+- Both exports are synchronous. In browsers, call them from a [Web Worker](playground/worker.js) to keep the UI responsive. The portable package above runs on one thread.
 
 `node results/wasm-test/verify.mjs [image ...]` checks the built bundle. It needs `sharp` and `@resvg/resvg-js`: point `ETCH_HARNESS` at a `package.json` that has them.
 
-### Playground
+### Threaded WASM and playground
 
-A static page for trying options, with a raster/SVG split view. Build `pkg/`, serve the repository root, and open <http://localhost:8080/playground/>:
+The optional `threads` feature enables Etch's Rayon code through [wasm-bindgen-rayon](https://docs.rs/wasm-bindgen-rayon/). The [build script](playground/build.py) builds both `pkg/` and `pkg-threaded/`. Only the threaded build uses nightly to rebuild the Rust standard library with atomics. With Python 3.9+, rustup and wasm-pack installed, run these commands from the repository root:
 
 ```powershell
-bunx http-server -c-1 .
+rustup target add wasm32-unknown-unknown
+rustup toolchain install nightly-2026-06-01 --profile minimal --component rust-src --target wasm32-unknown-unknown
+python playground/build.py
+python playground/serve.py
 ```
+
+Open <http://127.0.0.1:8080/playground/>, click **Sample** or open an image, and check **Threads** in the stats. Use <http://127.0.0.1:8080/playground/?threads=1> to force the portable build. On subsequent runs you only need the last command unless the Rust code changed.
+
+The playground starts one worker to coordinate traces. On an isolated page with shared memory and multiple logical cores, that worker loads `pkg-threaded/etch_wasm.js`, awaits `init()`, then awaits `initThreadPool(n)` once before tracing. It reuses up to eight Rayon workers. If the environment lacks support, the package is missing, or the pool fails to start within ten seconds, the playground falls back to `pkg/`. The reported time excludes startup and image decoding.
+
+For other hosts, serve both packages (including `pkg-threaded/snippets/`) and the playground from the same origin over HTTPS or localhost. Enable [cross-origin isolation](https://developer.mozilla.org/en-US/docs/Web/API/Window/crossOriginIsolated) with `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`. The included server sets both headers.
 
 ## CLI
 
