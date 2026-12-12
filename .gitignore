@@ -4,3 +4,5 @@
 /playground
 /pkg
 /pkg-threaded
+/benchmarks/__pycache__/
+/.ruff_cache/

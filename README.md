@@ -88,6 +88,10 @@ const { svg, scene } = traceScene(data, width, height, { preset: "auto" });
 
 The bindings return geometry in source pixels. [Build and threading](docs/web.md) · [TypeScript definitions](crates/etch-wasm/src/types.d.ts)
 
+## Check tracing quality
+
+Run `uv run benchmarks/pipeline.py` to build the release CLI, trace twelve cases and compare the rendered SVGs with the [reference measurements](benchmarks/reference.json). The [benchmark guide](benchmarks/README.md) covers comparing two builds, measuring individual stages and adding local PNGs.
+
 ## Feedback & Bug Reports
 
 Found a tracing artifact, a missing option, or a crash? [Open an issue](https://github.com/aikhe/etch/issues/new) with your OS, Etch version (`etch --version` for the CLI), and a minimal reproduction. For rendering issues, include the source image and generated SVG if you can share them.

@@ -1,0 +1,359 @@
+{
+  "filaments": {
+    "input": "3cb1fdfd1236214895981c9b09f3225918eea897540dd5b102a409284f7c5ef0",
+    "options": [
+      "-p",
+      "photo",
+      "-d",
+      "ultra",
+      "-c",
+      "256",
+      "-s",
+      "1",
+      "--precision",
+      "2"
+    ],
+    "boxes": {
+      "rim": [
+        38,
+        138,
+        74,
+        170
+      ],
+      "glints": [
+        77,
+        83,
+        104,
+        113
+      ]
+    },
+    "errors": {
+      "full": 4.27836,
+      "edges": 16.44933,
+      "rim": 4.13441,
+      "glints": 5.64588
+    },
+    "bytes": 22354,
+    "stats": {
+      "colors": 23,
+      "regions": 105,
+      "paths": 104,
+      "cubic": 430,
+      "line": 368,
+      "gradients": 17
+    }
+  },
+  "facets": {
+    "input": "74e779416ec6ad53ddb941680e06c1d6a3958d251391b160250cc27aab726914",
+    "options": [
+      "-p",
+      "photo",
+      "-d",
+      "ultra",
+      "-c",
+      "256",
+      "-s",
+      "1",
+      "--precision",
+      "2"
+    ],
+    "boxes": {
+      "tip": [
+        104,
+        4,
+        152,
+        59
+      ],
+      "leaves": [
+        82,
+        135,
+        174,
+        195
+      ]
+    },
+    "errors": {
+      "full": 3.07397,
+      "edges": 9.01096,
+      "tip": 4.87913,
+      "leaves": 5.32351
+    },
+    "bytes": 11310,
+    "stats": {
+      "colors": 22,
+      "regions": 28,
+      "paths": 28,
+      "cubic": 178,
+      "line": 81,
+      "gradients": 16
+    }
+  },
+  "ramps": {
+    "input": "2aefaf1685b9f444f72a726709274a50cfe9d7a726f7c758425f64000f3845b3",
+    "options": [
+      "-p",
+      "shaded",
+      "-d",
+      "ultra"
+    ],
+    "boxes": {},
+    "errors": {
+      "full": 1.0557,
+      "edges": 5.75862
+    },
+    "bytes": 3310,
+    "stats": {
+      "colors": 4,
+      "regions": 4,
+      "paths": 3,
+      "cubic": 62,
+      "line": 7,
+      "gradients": 4
+    }
+  },
+  "ink": {
+    "input": "f7ae2985f7be34d8d71059e5bc22dc55b2ebd3e9d7decf2522d395861dcf3051",
+    "options": [
+      "-p",
+      "lineart",
+      "-d",
+      "high"
+    ],
+    "boxes": {},
+    "errors": {
+      "full": 9.01662,
+      "edges": 25.90559
+    },
+    "bytes": 2019,
+    "stats": {
+      "colors": 2,
+      "regions": 5,
+      "paths": 6,
+      "cubic": 30,
+      "line": 12,
+      "gradients": 0
+    }
+  },
+  "tiles": {
+    "input": "3ba9dc771485bfbab8c87c2667e508949bc697e30342e2313c3ec0d255e36032",
+    "options": [
+      "-p",
+      "cel",
+      "-d",
+      "high"
+    ],
+    "boxes": {},
+    "errors": {
+      "full": 1.72783,
+      "edges": 7.21572
+    },
+    "bytes": 708,
+    "stats": {
+      "colors": 4,
+      "regions": 5,
+      "paths": 4,
+      "cubic": 6,
+      "line": 5,
+      "gradients": 0
+    }
+  },
+  "cutouts": {
+    "input": "d9887461e29b9add18a27929add91dfb71fece4cd14ef564bd343af326942c46",
+    "options": [
+      "-p",
+      "icon",
+      "--layout",
+      "cutouts"
+    ],
+    "boxes": {},
+    "errors": {
+      "full": 6.17954,
+      "edges": 20.239
+    },
+    "bytes": 1655,
+    "stats": {
+      "colors": 3,
+      "regions": 5,
+      "paths": 5,
+      "cubic": 39,
+      "line": 2,
+      "gradients": 0
+    }
+  },
+  "probe-clean": {
+    "input": "00aabbc92773298c228fac009b4aa2791b6d6b4b11a825a45aa001e0590bfe6b",
+    "options": [
+      "-p",
+      "photo",
+      "-d",
+      "ultra",
+      "-c",
+      "256",
+      "-s",
+      "1",
+      "--precision",
+      "2"
+    ],
+    "boxes": {},
+    "errors": {
+      "full": 2.11841,
+      "edges": 13.46823
+    },
+    "bytes": 7069,
+    "stats": {
+      "colors": 10,
+      "regions": 14,
+      "paths": 13,
+      "cubic": 131,
+      "line": 52,
+      "gradients": 7
+    }
+  },
+  "probe-clean-flat": {
+    "input": "fb30278e18bb15002914fc010b09d94cf38e0eb5043d1d5bc212f4956981b699",
+    "options": [
+      "-p",
+      "photo",
+      "-d",
+      "ultra",
+      "-c",
+      "256",
+      "-s",
+      "1",
+      "--precision",
+      "2",
+      "--flat"
+    ],
+    "boxes": {},
+    "errors": {
+      "full": 3.96332,
+      "edges": 14.0119
+    },
+    "bytes": 34272,
+    "stats": {
+      "colors": 22,
+      "regions": 112,
+      "paths": 111,
+      "cubic": 978,
+      "line": 354,
+      "gradients": 0
+    }
+  },
+  "probe-seed-0": {
+    "input": "acf7b7463560c0b73fefcaf36f0c31f0512fb18251117b9fd6450f8eea367b48",
+    "options": [
+      "-p",
+      "photo",
+      "-d",
+      "ultra",
+      "-c",
+      "256",
+      "-s",
+      "1",
+      "--precision",
+      "2"
+    ],
+    "boxes": {},
+    "errors": {
+      "full": 2.32442,
+      "edges": 13.41808
+    },
+    "bytes": 10943,
+    "stats": {
+      "colors": 16,
+      "regions": 24,
+      "paths": 23,
+      "cubic": 232,
+      "line": 85,
+      "gradients": 8
+    }
+  },
+  "probe-seed-0-flat": {
+    "input": "79ebc41141fcf54b8452ebc1cd945df62de0466550a09d1160b4eb8c5c01e5df",
+    "options": [
+      "-p",
+      "photo",
+      "-d",
+      "ultra",
+      "-c",
+      "256",
+      "-s",
+      "1",
+      "--precision",
+      "2",
+      "--flat"
+    ],
+    "boxes": {},
+    "errors": {
+      "full": 4.13797,
+      "edges": 14.58868
+    },
+    "bytes": 53064,
+    "stats": {
+      "colors": 35,
+      "regions": 169,
+      "paths": 168,
+      "cubic": 1541,
+      "line": 543,
+      "gradients": 0
+    }
+  },
+  "probe-seed-2": {
+    "input": "30ac242c93017dd1929b0a7185687fef0652cee2ea9e4a5bab796042e89a0460",
+    "options": [
+      "-p",
+      "photo",
+      "-d",
+      "ultra",
+      "-c",
+      "256",
+      "-s",
+      "1",
+      "--precision",
+      "2"
+    ],
+    "boxes": {},
+    "errors": {
+      "full": 2.01501,
+      "edges": 13.16196
+    },
+    "bytes": 12536,
+    "stats": {
+      "colors": 15,
+      "regions": 21,
+      "paths": 20,
+      "cubic": 254,
+      "line": 63,
+      "gradients": 13
+    }
+  },
+  "probe-seed-2-flat": {
+    "input": "48235b1fa1b9197b92ad26c70d093608805cb60d8ef9bba892f79fdbdd98016f",
+    "options": [
+      "-p",
+      "photo",
+      "-d",
+      "ultra",
+      "-c",
+      "256",
+      "-s",
+      "1",
+      "--precision",
+      "2",
+      "--flat"
+    ],
+    "boxes": {},
+    "errors": {
+      "full": 4.12217,
+      "edges": 14.49519
+    },
+    "bytes": 56442,
+    "stats": {
+      "colors": 36,
+      "regions": 198,
+      "paths": 197,
+      "cubic": 1645,
+      "line": 653,
+      "gradients": 0
+    }
+  }
+}
