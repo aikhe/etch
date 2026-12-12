@@ -1,5 +1,6 @@
 /target
 /results/**/*.png
 /scratch
+/playground
 /pkg
 /pkg-threaded

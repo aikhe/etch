@@ -28,22 +28,6 @@ Every boundary between two regions is found once on the pixel-corner lattice, sh
   Fills next to an ink stroke reach under it to its centerline. Primitives are used for untucked single-loop shapes.
 - `cutouts` emits each region as an exact compound path (outer loop + holes, `evenodd`) built from the shared chains, with zero overlap. Renderers show faint conflation seams along shared edges, as with any abutting-shape SVG. Only isolated islands become primitives, so exact shared edges stay exact. Line art is not stroked in this layout.
 
-## Local playground
-
-With Rust and [uv](https://docs.astral.sh/uv/) installed, run this from the repository root:
-
-```powershell
-uv run playground/app.py
-```
-
-Open the local URL printed by Gradio (usually <http://127.0.0.1:7860>). The [Python playground](playground/app.py) builds the release CLI and traces with native Rust and Rayon. The first launch also installs the Python dependencies in an isolated environment. No WASM build is needed.
-
-Choose **Open image** or use the clipboard button below the thumbnail. On narrow screens the controls sit below the preview. Changes trace automatically. **Precision** sets the number of decimal places in SVG coordinates (0–4). **Reset settings** restores the defaults and keeps your image.
-
-Drag the divider to compare the original with the SVG. The browser renders the vector side directly. The raster preview fits within 1800 × 1800 pixels, and both sides stay aligned when trimming. **Copy SVG** and **Download SVG** give you the original CLI output. Timings include native image decoding and tracing and exclude preview rendering.
-
-For fine detail in photos, choose **Photo** and **Ultra**. Above 50% smoothing, Etch applies less of the extra smoothing along edges it can locate in the source pixels. This preserves small bends in high-contrast contours while keeping the full smoothing setting on soft transitions.
-
 ## WebAssembly
 
 Needs the `wasm32-unknown-unknown` target and [`wasm-pack`](https://github.com/rustwasm/wasm-pack). Build an ES module into `pkg/`:
@@ -66,19 +50,16 @@ const { palette, scene } = traceScene(data, width, height, { colors: ["#111827",
 - All types are in the generated `pkg/etch_wasm.d.ts`.
 - Both exports are synchronous. In browsers, call them from a Web Worker to keep the UI responsive. The portable package above runs on one thread.
 
-### Threaded WASM and browser tests
+### Threaded WASM
 
-The optional `threads` feature enables Rayon through [wasm-bindgen-rayon](https://docs.rs/wasm-bindgen-rayon/). The [build script](crates/etch-wasm/build.py) builds both `pkg/` and `pkg-threaded/`. Only the threaded package requires nightly to rebuild the Rust standard library with atomics. From the repository root:
+The optional `threads` feature enables Rayon through [wasm-bindgen-rayon](https://docs.rs/wasm-bindgen-rayon/). Building the threaded package requires nightly Rust with `rust-src` to rebuild the standard library with atomics:
 
 ```powershell
-rustup target add wasm32-unknown-unknown
-rustup toolchain install nightly-2026-06-01 --profile minimal --component rust-src --target wasm32-unknown-unknown
-python crates/etch-wasm/build.py
-uvx --from playwright==1.64.1 playwright install chromium
-uv run crates/etch-wasm/test_browser.py
+rustup toolchain install nightly --profile minimal --component rust-src --target wasm32-unknown-unknown
+$env:RUSTUP_TOOLCHAIN = "nightly"
+$env:RUSTFLAGS = "-C target-feature=+atomics,+bulk-memory,+mutable-globals -C link-arg=--shared-memory -C link-arg=--max-memory=4294967296 -C link-arg=--import-memory -C link-arg=--export=__wasm_init_tls -C link-arg=--export=__tls_size -C link-arg=--export=__tls_align -C link-arg=--export=__tls_base"
+wasm-pack build crates/etch-wasm --target web --release --out-dir ../../pkg-threaded -- --features threads -Zbuild-std=std,panic_abort
 ```
-
-The [Playwright test](crates/etch-wasm/test_browser.py) loads the generated packages into Chromium workers with and without isolation. It checks invalid inputs and compares SVGs, stats, palettes and scene geometry across both builds. It runs independently of the playground and needs no running server.
 
 For a threaded browser app, serve both packages (including `pkg-threaded/snippets/`) from the same origin over HTTPS or localhost. Enable [cross-origin isolation](https://developer.mozilla.org/en-US/docs/Web/API/Window/crossOriginIsolated) with `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`. When `crossOriginIsolated` and `SharedArrayBuffer` are available, load `pkg-threaded/etch_wasm.js` in a worker and await `init()` and `initThreadPool(n)` once before tracing. Otherwise, or if pool startup fails, use the portable package in a fresh worker. The host application handles this selection.
 
