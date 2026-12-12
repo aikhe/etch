@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["gradio==6.33.0", "pillow>=11", "resvg-py==0.5.0"]
+# dependencies = ["gradio==6.33.0", "pillow>=11"]
 # ///
 """Local raster-to-SVG playground. Run with `uv run playground/app.py`."""
 
@@ -8,13 +8,11 @@ import os
 import re
 import subprocess
 from functools import partial
-from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
 
 import gradio as gr
 from PIL import Image, ImageDraw, ImageOps
-from resvg_py import svg_to_bytes
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = ROOT / os.environ.get("CARGO_TARGET_DIR", "target")
@@ -95,29 +93,37 @@ def sample():
     return image
 
 
-def comparison(source, svg, checker):
-    if not source or not svg:
+def comparison(source, output, checker):
+    if not source or not output:
         return None
     with Image.open(source) as image:
         original = ImageOps.exif_transpose(image).convert("RGBA")
     w, h = original.size
-    # Use the source canvas for the preview so a trimmed SVG stays registered.
-    # Leave the actual exported SVG and its viewBox untouched.
+    # Keep the SVG as vectors at every zoom. Use the original canvas for alignment
+    # even when the downloaded file has a trimmed viewBox.
     original.thumbnail((1800, 1800))
-    preview = (
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{original.width}" '
-        f'height="{original.height}" viewBox="0 0 {w} {h}">' + svg.partition(">")[2]
-    )
-    png = svg_to_bytes(svg_string=preview, skip_system_fonts=True)
-    rendered = Image.open(BytesIO(png)).convert("RGBA")
-    if checker and any(im.getextrema()[3][0] < 255 for im in (original, rendered)):
+    backdrop = ""
+    if checker:
         board = Image.new("RGBA", original.size, "#222222")
         pen = ImageDraw.Draw(board)
         for y in range(0, board.height, 12):
             for x in range(y % 24, board.width, 24):
                 pen.rectangle((x, y, x + 11, y + 11), fill="#333333")
-        return Image.alpha_composite(board, original), Image.alpha_composite(board, rendered)
-    return original, rendered
+        original = Image.alpha_composite(board, original)
+        backdrop = (
+            '<defs><pattern id="checker" patternUnits="userSpaceOnUse" width="24" height="24">'
+            '<rect width="24" height="24" fill="#222"/>'
+            '<path d="M0 0h12v12H0zM12 12h12v12H12z" fill="#333"/></pattern></defs>'
+            f'<rect width="{original.width}" height="{original.height}" fill="url(#checker)"/>'
+        )
+    body = output.read_text(encoding="utf-8").partition(">")[2]
+    preview = output.with_suffix(".checked.svg" if checker else ".plain.svg")
+    preview.write_text(
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{original.width}" height="{original.height}">'
+        f'{backdrop}<svg viewBox="0 0 {w} {h}" preserveAspectRatio="none">{body}</svg>',
+        encoding="utf-8",
+    )
+    return original, str(preview)
 
 
 def trace(
@@ -174,23 +180,22 @@ def trace(
         return empty_result("Couldn’t trace this image. Try another raster file or reset settings.")
 
     svg = run.stdout.decode("utf-8")
-    images = comparison(source, svg, checker)
     # Keep downloads distinct across tabs and successive traces of the same image.
     output = Path(mkdtemp(dir=folder)) / Path(source).with_suffix(".svg").name
     output.write_bytes(run.stdout)
     return (
-        images,
+        comparison(source, output, checker),
         trace_summary(report, len(run.stdout)),
         gr.update(value=output, interactive=True),
         svg,
-        svg,
+        output,
         gr.update(value="Copy SVG", interactive=True),
     )
 
 
 def empty_result(message):
     disabled = gr.update(value=None, interactive=False)
-    return None, message, disabled, "", "", gr.update(value="Copy SVG", interactive=False)
+    return None, message, disabled, "", None, gr.update(value="Copy SVG", interactive=False)
 
 
 def trace_summary(report, size):
@@ -376,7 +381,7 @@ def playground(folder):
         defaults = [control.value for control in settings]
         reset.click(lambda: defaults, outputs=settings)
         # Only render SVG produced by Etch, never text submitted by the browser.
-        last_svg = gr.State("")
+        last_svg = gr.State(None)
         checker.change(comparison, inputs=[source, last_svg, checker], outputs=images)
         gr.on(
             triggers=[app.load, source.change, *(control.change for control in settings)],
@@ -399,6 +404,7 @@ if __name__ == "__main__":
             server_name="127.0.0.1",
             share=False,
             footer_links=[],
+            head='<link rel="icon" href="data:,">',
             theme=theme(),
             css=LAYOUT,
         )
