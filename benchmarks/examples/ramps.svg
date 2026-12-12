@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="288" height="192">
+  <defs>
+    <linearGradient id="ramp" x2="0.8" y2="0.8">
+      <stop stop-color="#435479"/>
+      <stop offset="0.65" stop-color="#7d99b6"/>
+      <stop offset="1" stop-color="#fbf2c3"/>
+    </linearGradient>
+    <radialGradient id="light" cx="0.4" cy="0.4" r="0.65">
+      <stop stop-color="#fffbc7"/>
+      <stop offset="0.55" stop-color="#e89756"/>
+      <stop offset="1" stop-color="#672737"/>
+    </radialGradient>
+  </defs>
+  <rect width="288" height="192" fill="url(#ramp)"/>
+  <ellipse cx="144" cy="96" rx="99" ry="69" fill="url(#light)"/>
+</svg>
