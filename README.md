@@ -40,7 +40,9 @@ Open the local URL printed by Gradio (usually <http://127.0.0.1:7860>). The [Pyt
 
 Choose **Open image** or use the clipboard button below the thumbnail. On narrow screens the controls sit below the preview. Changes trace automatically. **Precision** sets the number of decimal places in SVG coordinates (0–4). **Reset settings** restores the defaults and keeps your image.
 
-Drag the divider to compare the original and the rendered SVG. The preview fits within 1800 × 1800 pixels and keeps trimmed shapes aligned. **Copy SVG** and **Download SVG** give you the original CLI output. Timings include native image decoding and tracing and exclude preview rendering.
+Drag the divider to compare the original with the SVG. The browser renders the vector side directly. The raster preview fits within 1800 × 1800 pixels, and both sides stay aligned when trimming. **Copy SVG** and **Download SVG** give you the original CLI output. Timings include native image decoding and tracing and exclude preview rendering.
+
+For fine detail in photos, choose **Photo** and **Ultra**. Above 50% smoothing, Etch applies less of the extra smoothing along edges it can locate in the source pixels. This preserves small bends in high-contrast contours while keeping the full smoothing setting on soft transitions.
 
 ## WebAssembly
 

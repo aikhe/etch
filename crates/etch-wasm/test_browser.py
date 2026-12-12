@@ -83,7 +83,11 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
                     base64.b64encode(pixels).decode("ascii"),
                 )
 
-            for options in ({"preset": "shaded"}, {"preset": "icon", "trim": True, "minify": True}):
+            for options in (
+                {"preset": "shaded"},
+                {"preset": "icon", "trim": True, "minify": True},
+                {"preset": "photo", "detail": "ultra", "colors": 256, "smooth": 1, "precision": 4},
+            ):
                 results = []
                 for worker in (portable, parallel):
                     svg = await worker.evaluate("o => etch.traceSvg(rgba, 128, 96, o)", options)
