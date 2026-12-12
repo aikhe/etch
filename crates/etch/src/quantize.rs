@@ -12,6 +12,19 @@ pub struct Deblended {
     pub blend: Vec<bool>,
 }
 
+impl Deblended {
+    /// Full snapping keeps anti-alias colors out of the palette, but can
+    /// erase a fine highlight when both edges fit inside the sampling window.
+    /// For labeling, retain half the measured coverage of each blend pixel.
+    pub fn restore_edge_coverage(&mut self, raster: &Raster) {
+        for ((rgb, &blend), src) in self.rgb.iter_mut().zip(&self.blend).zip(&raster.rgb) {
+            if blend {
+                *rgb = [0, 1, 2].map(|k| (rgb[k] as u16 + src[k] as u16).div_ceil(2) as u8);
+            }
+        }
+    }
+}
+
 const DIRS: [(isize, isize); 4] = [(1, 0), (0, 1), (1, 1), (1, -1)];
 
 /// Detects pixels that are a linear sRGB mix of two contrasting pixels on opposite sides
@@ -499,6 +512,18 @@ mod tests {
         let mut want = FLAT.to_vec();
         want.sort();
         assert_eq!(pal, want);
+    }
+
+    #[test]
+    fn partial_coverage_only_changes_blend_pixels() {
+        let src = raster(2, 1, |_, _| [210, 120, 61]);
+        let mut db = Deblended {
+            rgb: vec![[250, 80, 20], [210, 120, 61]],
+            blend: vec![true, false],
+        };
+        db.restore_edge_coverage(&src);
+        assert_eq!(db.rgb, [[230, 100, 41], [210, 120, 61]]);
+        assert_eq!(src.rgb[0], [210, 120, 61]);
     }
 
     #[test]

@@ -191,14 +191,17 @@ fn build(image: &Image, options: &Options) -> (Scene, Stats, Timer) {
     }
     timer.lap("preprocess");
 
-    let deblended = quantize::deblend(&raster);
+    let mut deblended = quantize::deblend(&raster);
     let palette = quantize::palette(&deblended, &raster.opaque, &params);
+    if params.fine_detail {
+        deblended.restore_edge_coverage(&raster);
+    }
     timer.lap("quantize");
 
     let mut seg = segment::segment(&raster, &source, &deblended, &palette, &params);
     timer.lap("segment");
     let fills = if params.gradients {
-        let fills = gradients::apply(&mut seg, &palette, &raster, &source);
+        let fills = gradients::apply(&mut seg, &palette, &raster, &source, params.fine_detail);
         timer.lap("gradients");
         fills
     } else {
@@ -210,15 +213,14 @@ fn build(image: &Image, options: &Options) -> (Scene, Stats, Timer) {
     timer.lap("mesh");
 
     let shaping = curves::Shaping::from_params(&params);
-    let mut shapes = curves::shape_all(
-        &mesh,
-        &seg,
-        &raster,
-        &palette,
-        &fills,
-        shaping,
-        preset == Preset::Photo && params.polish,
-    );
+    let detail = if params.fine_detail {
+        curves::EdgeDetail::Fine
+    } else if preset == Preset::Photo && params.polish {
+        curves::EdgeDetail::Photo
+    } else {
+        curves::EdgeDetail::Standard
+    };
+    let mut shapes = curves::shape_all(&mesh, &seg, &raster, &palette, &fills, shaping, detail);
     timer.lap("curves");
     let polish_source = params.polish.then_some(&source);
     if let Some(src) = polish_source {

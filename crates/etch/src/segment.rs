@@ -70,12 +70,75 @@ pub fn segment(
     if p.fixed_palette.is_none() || palette.len() > 1 {
         relax(&mut labels, &best, &lc, &pal, w, h, p);
     }
+    drop(lc);
+    drop(best);
+    if p.fine_detail {
+        connect_diagonals(&mut labels, source, &pal);
+    }
     for _ in 0..4 {
         if !refine(&mut labels, &r.rgb, &source.rgb, &pal, w, h, p) {
             break;
         }
     }
     absorb(labels, &pal, w, h, p)
+}
+
+/// Deblending can turn a narrow diagonal into corner-touching pixels that
+/// four-connected cleanup would erase as specks. Connect only a continuing
+/// line with evidence of partial coverage in the original raster.
+fn connect_diagonals(labels: &mut [u16], source: &Raster, pal: &[LumaChroma]) {
+    let (w, h) = (source.width, source.height);
+    if w < 4 || h < 4 {
+        return;
+    }
+    // Read the same neighborhood regardless of which bridges have been added.
+    let original = labels.to_vec();
+    let sample = |j: usize| LumaChroma::from_rgb8(source.rgb[j]);
+    for y in 1..h - 2 {
+        for x in 1..w - 2 {
+            let i = y * w + x;
+            if original[i] == original[i + 1] || original[i] == original[i + w] {
+                continue;
+            }
+            // a,d are the two tips. b,c are the possible connecting pixels.
+            for (a, b, c, d, step) in [
+                (i, i + 1, i + w, i + w + 1, w + 1),
+                (i + 1, i, i + w + 1, i + w, w - 1),
+            ] {
+                let [left, bg, other, right] = [a, b, c, d].map(|j| original[j]);
+                if [left, bg, other, right].contains(&NO_LABEL)
+                    || [bg, other].contains(&left)
+                    || [bg, other].contains(&right)
+                {
+                    continue;
+                }
+                let ink = sample(a);
+                let paper = pal[bg as usize];
+                let gap = ink.dist(paper);
+                if gap < 0.10
+                    || ink.dist(sample(d)) > 0.35 * gap
+                    || paper.dist(pal[other as usize]) > 0.35 * gap
+                {
+                    continue;
+                }
+                if ![a - step, d + step]
+                    .iter()
+                    .any(|&j| original[j] != NO_LABEL && ink.dist(sample(j)) < 0.4 * gap)
+                {
+                    continue;
+                }
+                let coverage = |j| {
+                    let (t, off) = project(sample(j), paper, ink);
+                    if off < 0.25 * gap { t } else { 0.0 }
+                };
+                let (tb, tc) = (coverage(b), coverage(c));
+                if tb.max(tc) >= 0.2 {
+                    let link = if tb >= tc { b } else { c };
+                    labels[link] = left;
+                }
+            }
+        }
+    }
 }
 
 /// What `refine` does with one region.
@@ -802,6 +865,41 @@ mod tests {
         assert_ne!(id[0], id[3]);
         let adj = adjacency(&id, regions.len(), 2, 2);
         assert_eq!(adj[id[0] as usize].len(), 2);
+    }
+
+    #[test]
+    fn diagonal_repair_requires_coverage_and_continuation() {
+        let pal = to_luma_chroma(&[[220; 3], [80; 3]]);
+        for flip in [false, true] {
+            let idx = |x: usize, y: usize| y * 8 + if flip { 7 - x } else { x };
+            let mut src = raster(8, 8, |_, _| [220; 3]);
+            let mut labels = [0; 64];
+            for i in 2..=5 {
+                labels[idx(i, i)] = 1;
+                src.rgb[idx(i, i)] = [80; 3];
+            }
+            let original = labels;
+            connect_diagonals(&mut labels, &src, &pal);
+            assert_eq!(labels, original, "hard corner contacts stay separate");
+            for i in 2..5 {
+                src.rgb[idx(i + 1, i)] = [165; 3];
+            }
+            connect_diagonals(&mut labels, &src, &pal);
+            let (regions, _) = components(&labels, 8, 8);
+            assert_eq!(regions[idx(2, 2)], regions[idx(5, 5)]);
+            assert_ne!(regions[idx(2, 2)], regions[idx(0, 0)]);
+            for i in 2..5 {
+                assert_eq!(labels[idx(i + 1, i)], 1);
+                assert_eq!(labels[idx(i, i + 1)], 0);
+            }
+            let mut isolated = original;
+            for i in [2, 5] {
+                isolated[idx(i, i)] = NO_LABEL;
+            }
+            let before = isolated;
+            connect_diagonals(&mut isolated, &src, &pal);
+            assert_eq!(isolated, before, "a pair alone does not define a line");
+        }
     }
 
     #[test]

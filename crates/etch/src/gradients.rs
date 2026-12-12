@@ -329,6 +329,14 @@ const SLOPE_SAMPLES: usize = 512;
 const SINGLE_AREA: u32 = 64;
 const SINGLE_RATIO: f64 = 0.7;
 const SINGLE_GAIN: f64 = 6.0;
+/// Small highlights in Photo Ultra can carry real shading. With fewer samples,
+/// require a stronger gain over a flat fill and limit the number of fitted stops.
+const FINE_AREA: u32 = 16;
+const FINE_GAIN: f64 = 24.0;
+/// With enough pixels, subtle shading in Photo Ultra can be visible below
+/// the usual span threshold. Keep the same relative improvement over grain.
+const SHADE_GAIN: f64 = 2.0;
+const SHADE_SPAN: f32 = 0.02;
 /// Minimum perceptual span of an accepted gradient's stops.
 const MIN_SPAN: f32 = 0.05;
 /// Geometry tuning. A fit whose error stays `TUNE_MIN` per unit weight (sRGB², summed) above
@@ -428,6 +436,7 @@ pub fn apply(
     palette: &[[u8; 3]],
     filtered: &Raster,
     source: &Raster,
+    fine_shading: bool,
 ) -> Vec<Option<Gradient>> {
     let crisp = crisp_cracks(seg, source);
     let region = seg.region.clone();
@@ -553,11 +562,12 @@ pub fn apply(
     let fills = merge(seg, &owner, fills);
 
     // Stage 2: single-region upgrades, weighted by the merged regions' own rims.
+    let min_area = if fine_shading { FINE_AREA } else { SINGLE_AREA };
     let active: Vec<bool> = seg
         .regions
         .iter()
         .enumerate()
-        .map(|(r, reg)| fills[r].is_none() && reg.area >= SINGLE_AREA)
+        .map(|(r, reg)| fills[r].is_none() && reg.area >= min_area)
         .collect();
     if !active.iter().any(|&a| a) {
         return fills;
@@ -579,19 +589,27 @@ pub fn apply(
         // A rim's blend can pull the palette color off a flat interior, which recolor fixes
         // without a gradient: the region's own mean color bounds its flat error too.
         g.flat = g.flat.min(mean_sse(&g.pts));
+        let area = seg.regions[r].area;
+        let (gain, stops, span) = if area < SINGLE_AREA {
+            (FINE_GAIN, COMPACT_STOPS, MIN_SPAN)
+        } else if fine_shading {
+            (SHADE_GAIN, MAX_STOPS, SHADE_SPAN)
+        } else {
+            (SINGLE_GAIN, MAX_STOPS, MIN_SPAN)
+        };
         // Too little error above the grain for any gradient to gain enough.
-        if g.flat - g.floor.min(g.flat) < SINGLE_GAIN * g.n {
+        if g.flat - g.floor.min(g.flat) < gain * g.n {
             return None;
         }
-        let untuned = fit(&g.px, &g.pts, &sm, &[r as u32])?;
-        let first = if seg.regions[r].area as usize >= TUNE_AREA {
+        let untuned = fit_with(&g.px, &g.pts, &sm, &[r as u32], FIT_TOP, stops)?;
+        let first = if area as usize >= TUNE_AREA {
             untuned.tuned_near(&g, SINGLE_RATIO)
         } else {
             untuned.fit
         };
         (g.beats(first.sse, SINGLE_RATIO)
-            && g.flat - first.sse >= SINGLE_GAIN * g.n
-            && first.gradient.span() >= MIN_SPAN)
+            && g.flat - first.sse >= gain * g.n
+            && first.gradient.span() >= span)
             .then_some(first.gradient)
     });
     fills
@@ -3134,7 +3152,7 @@ mod tests {
         });
         let (mut seg, palette) = banded(&r, 8, None);
         assert!(seg.regions.len() >= 6);
-        let fills = apply(&mut seg, &palette, &r, &r);
+        let fills = apply(&mut seg, &palette, &r, &r, false);
         assert_eq!(seg.regions.len(), 1);
         assert!(matches!(
             fills[0].as_ref().map(|g| g.geometry),
@@ -3172,7 +3190,7 @@ mod tests {
             .collect();
         let (mut seg, palette) = segmented(&r, &labels);
         assert!(seg.regions.len() >= 10);
-        let fills = apply(&mut seg, &palette, &r, &r);
+        let fills = apply(&mut seg, &palette, &r, &r, false);
         let disk = seg.region[70 * w + 70];
         for y in [20, 45, 95, 120] {
             assert_eq!(seg.region[y * w + 70], disk, "band at y {y} joins the disk");
@@ -3194,7 +3212,7 @@ mod tests {
             .map(|i| u16::from(coverage(i % w, i / w, c, rad, 3.0) >= 0.5))
             .collect();
         let (mut seg, palette) = segmented(&r, &labels);
-        let fills = apply(&mut seg, &palette, &r, &r);
+        let fills = apply(&mut seg, &palette, &r, &r, false);
         assert!(fills.iter().all(Option::is_none), "{fills:?}");
     }
 
@@ -3225,7 +3243,7 @@ mod tests {
             })
             .collect();
         let (mut seg, palette) = segmented(&r, &labels);
-        let fills = apply(&mut seg, &palette, &r, &r);
+        let fills = apply(&mut seg, &palette, &r, &r, false);
         assert!(fills[seg.region[10 * w + 60] as usize].is_some());
         let inside = seg.region[45 * w + 60];
         for (x, y) in [(60, 10), (60, 80), (20, 45), (100, 45)] {
@@ -3301,7 +3319,7 @@ mod tests {
             }
         });
         let (mut seg, palette) = banded(&r, 8, Some(60));
-        let fills = apply(&mut seg, &palette, &r, &r);
+        let fills = apply(&mut seg, &palette, &r, &r, false);
         let left = seg.region[40 * 120 + 10];
         let right = seg.region[40 * 120 + 110];
         assert_ne!(left, right, "objects stay separate");
@@ -3325,12 +3343,60 @@ mod tests {
             }
         });
         let (mut seg, palette) = banded(&r, 10, Some(80));
-        let fills = apply(&mut seg, &palette, &r, &r);
+        let fills = apply(&mut seg, &palette, &r, &r, false);
         let left = seg.region[40 * 160 + 10];
         let right = seg.region[40 * 160 + 150];
         assert_ne!(left, right, "halves stay separate");
         assert!(fills[left as usize].is_some(), "left half settles");
         assert!(fills[right as usize].is_some(), "right half settles");
+    }
+
+    #[test]
+    fn fine_shading_recovers_small_highlights_without_splitting_paths() {
+        let r = raster(4, 4, |_, y| [(60.0 + y * 40.0) as u8; 3]);
+        for fine in [false, true] {
+            let (mut seg, palette) = segmented(&r, &[0; 16]);
+            let fills = apply(&mut seg, &palette, &r, &r, fine);
+            assert_eq!(seg.regions.len(), 1);
+            assert_eq!(fills[0].is_some(), fine);
+            if let Some(g) = &fills[0] {
+                assert!(g.stops.len() <= COMPACT_STOPS);
+                for y in 0..4 {
+                    let got = g.color_at([1.5, y as f32 + 0.5]);
+                    assert!((got[0] - r.rgb[y * 4][0] as f32).abs() < 2.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fine_shading_resolves_subtle_ramps_on_larger_regions() {
+        let r = raster(16, 16, |x, _| [120 + (x * 0.6) as u8; 3]);
+        for fine in [false, true] {
+            let (mut seg, palette) = segmented(&r, &[0; 256]);
+            let fills = apply(&mut seg, &palette, &r, &r, fine);
+            assert_eq!(fills[0].is_some(), fine);
+        }
+    }
+
+    #[test]
+    fn fine_shading_skips_tiny_regions_and_weak_or_noisy_fills() {
+        for r in [
+            raster(3, 5, |_, y| [(40.0 * y) as u8; 3]),
+            raster(4, 4, |_, _| [80; 3]),
+            raster(4, 4, |_, y| [(2.0 * y) as u8; 3]),
+            raster(6, 6, |x, y| {
+                [if (x as usize + y as usize) % 2 == 0 {
+                    90
+                } else {
+                    120
+                }; 3]
+            }),
+        ] {
+            let (mut seg, palette) = segmented(&r, &vec![0; r.rgb.len()]);
+            let fills = apply(&mut seg, &palette, &r, &r, true);
+            assert!(fills[0].is_none());
+        }
     }
 
     #[test]
@@ -3364,7 +3430,7 @@ mod tests {
                 bbox: [0, 0, 99, 99],
             }],
         };
-        let fills = apply(&mut seg, &[[121, 121, 121]], &r, &r);
+        let fills = apply(&mut seg, &[[121, 121, 121]], &r, &r, false);
         assert!(fills[0].is_none());
     }
 
@@ -3715,7 +3781,7 @@ mod tests {
             .collect();
         let (mut seg, palette) = segmented(&r, &labels);
         assert!(seg.regions.len() >= 12, "{}", seg.regions.len());
-        let fills = apply(&mut seg, &palette, &r, &r);
+        let fills = apply(&mut seg, &palette, &r, &r, false);
         let at = |p: [usize; 2]| seg.region[p[1] * 200 + p[0]];
         let probes: Vec<[usize; 2]> = (0..12)
             .map(|k| {

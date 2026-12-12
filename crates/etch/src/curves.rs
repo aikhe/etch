@@ -97,12 +97,16 @@ impl Shaping {
         0.4 + 2.5 * smooth
     }
 
-    /// Strong fairing can erase a narrow bend before Ultra's edge polish sees it.
-    /// Where the raster locates the edge reliably, keep only a quarter of the
-    /// extra smoothing above the Photo default. Unresolved seams keep the full setting.
-    fn photo_edge(mut self, placed_fraction: f32) -> Self {
-        let extra = (self.sigma - Self::sigma(0.5)).max(0.0);
-        self.sigma -= 0.75 * placed_fraction * extra;
+    /// Strong fairing can erase narrow bends before edge polish sees them.
+    /// Tighten the fit only where the image resolved subpixel crossings.
+    fn photo_edge(mut self, placed_fraction: f32, fine: bool) -> Self {
+        if fine {
+            self.fit_tol *= 1.0 - 0.35 * placed_fraction;
+            self.sigma -= 0.8 * placed_fraction * (self.sigma - Self::sigma(0.0)).max(0.0);
+        } else {
+            let extra = (self.sigma - Self::sigma(0.5)).max(0.0);
+            self.sigma -= 0.75 * placed_fraction * extra;
+        }
         self
     }
 }
@@ -145,6 +149,13 @@ fn seam_shaping(s: Shaping, contrast: f32) -> Shaping {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EdgeDetail {
+    Standard,
+    Photo,
+    Fine,
+}
+
 pub fn shape_all(
     mesh: &Mesh,
     seg: &Segmentation,
@@ -152,7 +163,7 @@ pub fn shape_all(
     palette: &[[u8; 3]],
     fills: &[Option<Gradient>],
     s: Shaping,
-    ultra_photo: bool,
+    detail: EdgeDetail,
 ) -> Vec<Shape> {
     // A side's paint at a point: its gradient there, or its flat palette color.
     let paint = |region: u32, p: P| -> [f32; 3] {
@@ -170,8 +181,13 @@ pub fn shape_all(
             .collect();
         let (target, chain_s) = if c.left != NONE && c.right != NONE {
             let sides = |p: P| (paint(c.left, p), paint(c.right, p));
-            let (target, placed) = subpixel(c, &lattice, seg, raster, &sides);
-            let s = if ultra_photo { s.photo_edge(placed) } else { s };
+            let fine = detail == EdgeDetail::Fine;
+            let (target, placed) = subpixel(c, &lattice, seg, raster, &sides, fine);
+            let s = if detail == EdgeDetail::Standard {
+                s
+            } else {
+                s.photo_edge(placed, fine)
+            };
             let chain_s = if lattice.len() >= SOFT_SEAM_MIN_LEN
                 && (fills[c.left as usize].is_some() || fills[c.right as usize].is_some())
             {
@@ -226,6 +242,7 @@ fn subpixel(
     seg: &Segmentation,
     raster: &Raster,
     sides: &dyn Fn(P) -> ([f32; 3], [f32; 3]),
+    fine: bool,
 ) -> (Vec<P>, f32) {
     let mut out = lattice.to_vec();
     let (w, h) = (raster.width as i64, raster.height as i64);
@@ -296,7 +313,7 @@ fn subpixel(
         }
         // Right-hand normal points into the right region, where the projection rises to 1.
         let nrm = [-t[1] / tl, t[0] / tl];
-        if let Some(p) = coverage_crossing(lattice[i], nrm, &own) {
+        if let Some(p) = coverage_crossing(lattice[i], nrm, &own, fine) {
             out[i] = p;
             placed += 1;
             continue;
@@ -332,7 +349,12 @@ const COVERAGE_REACH: i64 = 2;
 /// pattern. The two columns beside the vertex are averaged to place the edge at its lattice
 /// x. Third-region pixels count as pure on their side. `None` when the estimate strays more
 /// than a pixel, e.g. across a line thinner than the window.
-fn coverage_crossing(v: P, nrm: P, own: &impl Fn(i64, i64) -> Option<f32>) -> Option<P> {
+fn coverage_crossing(
+    v: P,
+    nrm: P,
+    own: &impl Fn(i64, i64) -> Option<f32>,
+    fine: bool,
+) -> Option<P> {
     let horizontal = nrm[1].abs() >= nrm[0].abs();
     // Unit step across the edge toward the right region (where coverage is 1).
     let toward_b = if horizontal {
@@ -344,6 +366,7 @@ fn coverage_crossing(v: P, nrm: P, own: &impl Fn(i64, i64) -> Option<f32>) -> Op
     let mut total = 0.0;
     for side in [-1, 0] {
         let mut a_extent = 0.0;
+        let mut previous = 1.0;
         for k in -COVERAGE_REACH..COVERAGE_REACH {
             let (px, py) = if horizontal {
                 (vx + side, vy + k)
@@ -354,7 +377,14 @@ fn coverage_crossing(v: P, nrm: P, own: &impl Fn(i64, i64) -> Option<f32>) -> Op
             let before = k < 0;
             let expected = if before == toward_b { 0.0 } else { 1.0 };
             let t = own(px, py).unwrap_or(expected);
-            a_extent += if toward_b { 1.0 - t } else { t };
+            let coverage = if toward_b { 1.0 - t } else { t };
+            // Coverage should fall monotonically across one edge. A reversal
+            // includes the far side of a thin stroke. Use the local crossing instead.
+            if fine && coverage > previous + 0.15 {
+                return None;
+            }
+            previous = coverage;
+            a_extent += coverage;
         }
         total += a_extent;
     }
@@ -1028,6 +1058,15 @@ mod tests {
     use crate::mesh::{build, tests::seg_from};
 
     #[test]
+    fn fine_crossing_rejects_the_far_edge_of_a_thin_line() {
+        let v = [4.0, 4.0];
+        let one_pixel = |x, _| Some(if x == 4 { 1.0 } else { 0.0 });
+        assert!(coverage_crossing(v, [1.0, 0.0], &one_pixel, true).is_none());
+        let step = |x, _| Some(if x >= 4 { 1.0 } else { 0.0 });
+        assert_eq!(coverage_crossing(v, [1.0, 0.0], &step, true), Some(v));
+    }
+
+    #[test]
     fn subpixel_finds_partial_coverage_edge() {
         // Black | white with column 4 at 30% white: the true edge sits at x = 4.7, while the
         // de-blended labels put the lattice boundary at x = 5.
@@ -1055,7 +1094,14 @@ mod tests {
             .iter()
             .map(|p| [p[0] as f32, p[1] as f32])
             .collect();
-        let (moved, placed) = subpixel(chain, &lattice, &seg, &raster, &|_| ([0.0; 3], [255.0; 3]));
+        let (moved, placed) = subpixel(
+            chain,
+            &lattice,
+            &seg,
+            &raster,
+            &|_| ([0.0; 3], [255.0; 3]),
+            true,
+        );
         assert_eq!(placed, 1.0);
         for p in &moved[1..moved.len() - 1] {
             assert!((p[0] - 4.7).abs() < 0.12, "x = {}", p[0]);
@@ -1129,7 +1175,11 @@ mod tests {
                 &[[0; 3], [255; 3]],
                 &[None, None],
                 s,
-                ultra_photo,
+                if ultra_photo {
+                    EdgeDetail::Fine
+                } else {
+                    EdgeDetail::Standard
+                },
             )
             .swap_remove(shared)
         };
@@ -1148,9 +1198,11 @@ mod tests {
                 sigma: Shaping::sigma(smooth),
                 ..shaping()
             };
-            assert_eq!(s.photo_edge(0.0).sigma, s.sigma);
+            assert_eq!(s.photo_edge(0.0, false).sigma, s.sigma);
+            assert_eq!(s.photo_edge(0.0, true).sigma, s.sigma);
+            assert_eq!(s.photo_edge(0.0, true).fit_tol, s.fit_tol);
             if smooth <= 0.5 {
-                assert_eq!(s.photo_edge(1.0).sigma, s.sigma);
+                assert_eq!(s.photo_edge(1.0, false).sigma, s.sigma);
             }
         }
     }

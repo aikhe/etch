@@ -241,6 +241,8 @@ pub(crate) struct Params {
     pub seam: Seam,
     /// Fit linear and radial gradient fills.
     pub gradients: bool,
+    /// Extra detail on photographic edges and shading when the palette is adaptive.
+    pub fine_detail: bool,
     /// Replace thin ink fills with centerline strokes.
     pub strokes: bool,
     /// Shared-edge raster polish of fill colors and chain geometry (ultra detail).
@@ -300,18 +302,27 @@ impl Params {
         } else {
             dup_contrast * ms
         };
+        let gradients = !options.flat
+            && options
+                .gradients
+                .unwrap_or(matches!(preset, Preset::Shaded | Preset::Photo));
+        let fine_detail = preset == Preset::Photo
+            && detail == Detail::Ultra
+            && gradients
+            && fixed_palette.is_none();
         Self {
             max_colors,
             fixed_palette,
             merge_de: merge_de * ms,
             min_area: (min_area * area_s).round().max(1.0) as u32,
-            keep_contrast: 0.22,
+            // Preserve small highlights and short ink tips at photographic contrast.
+            keep_contrast: if fine_detail { 0.12 } else { 0.22 },
             keep_area,
             bridge_area,
             dup_contrast,
             absorb_energy: absorb_energy * energy_s,
             mrf_lambda: lambda,
-            mrf_sigma: 0.06,
+            mrf_sigma: if fine_detail { 0.045 } else { 0.06 },
             mrf_sweeps: 4,
             smooth: options.smooth.unwrap_or(smooth).clamp(0.0, 1.0),
             fit_tol: fit_tol * fit_s,
@@ -323,10 +334,8 @@ impl Params {
             max_stroke: 12.0,
             tuck: 0.8,
             seam: options.seam,
-            gradients: !options.flat
-                && options
-                    .gradients
-                    .unwrap_or(matches!(preset, Preset::Shaded | Preset::Photo)),
+            gradients,
+            fine_detail,
             strokes: !options.flat
                 && options.layout == Layout::Stacked
                 && options.strokes.unwrap_or(preset == Preset::Lineart),
@@ -355,6 +364,28 @@ mod tests {
         // Multibyte input must error, not panic on a char boundary.
         assert!("#1é234".parse::<Colors>().is_err());
         assert!("#+f+f+f".parse::<Colors>().is_err());
+    }
+
+    #[test]
+    fn fine_detail_requires_photo_ultra_with_gradients_and_an_adaptive_palette() {
+        let mut options = Options {
+            detail: Some(Detail::Ultra),
+            ..Options::default()
+        };
+        let fine = |p, opts: &Options| Params::resolve(p, opts).fine_detail;
+        assert!(fine(Preset::Photo, &options));
+        assert!(!fine(Preset::Shaded, &options));
+        options.detail = Some(Detail::High);
+        assert!(!fine(Preset::Photo, &options));
+        options.detail = Some(Detail::Ultra);
+        options.gradients = Some(false);
+        assert!(!fine(Preset::Photo, &options));
+        options.gradients = Some(true);
+        options.flat = true;
+        assert!(!fine(Preset::Photo, &options));
+        options.flat = false;
+        options.colors = Some(Colors::Fixed(vec![[0; 3], [255; 3]]));
+        assert!(!fine(Preset::Photo, &options));
     }
 
     #[test]
