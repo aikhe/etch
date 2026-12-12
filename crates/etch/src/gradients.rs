@@ -301,8 +301,10 @@ const GROUP_RATIO: f64 = 0.5;
 /// The cut of the flat error above the grain that a merge only tuning explains must make, as
 /// tuning searches for a geometry that beats the bands.
 const TUNED_RATIO: f64 = 0.2;
-/// Fits one linked group may spend on splitting before its remaining parts stay flat.
+/// Fits one linked group may spend on splitting before its remaining parts stay flat, scaling
+/// up to `GROUP_FITS_MAX` for large linked components.
 const GROUP_FITS: usize = 24;
+const GROUP_FITS_MAX: usize = 96;
 /// Fits a group's core search runs before the group splits.
 const CORE_PASSES: usize = 3;
 /// A passing core drops members whose error above the grain exceeds this multiple of their
@@ -517,7 +519,7 @@ pub fn apply(
     let settled: Vec<Vec<(Vec<u32>, Gradient)>> = par::map_range(groups.len(), |g| {
         let (regions, links) = &groups[g];
         let mut out = Vec::new();
-        let mut budget = GROUP_FITS;
+        let mut budget = regions.len().clamp(GROUP_FITS, GROUP_FITS_MAX);
         settle(
             regions.clone(),
             links.clone(),
@@ -1204,12 +1206,12 @@ fn settle(
                 .iter()
                 .map(|r| taken.binary_search(r).is_err())
                 .collect();
-            let parts = components(&regions, &links, |r| usize::from(left[index(r)]));
-            for (rs, ls) in parts {
-                if rs.iter().all(|&r| left[index(r)]) {
-                    settle(rs, ls, ctx, budget, taken, out);
-                }
-            }
+            let children: Vec<(Vec<u32>, Vec<Link>)> =
+                components(&regions, &links, |r| usize::from(left[index(r)]))
+                    .into_iter()
+                    .filter(|(rs, _)| rs.len() >= 2 && rs.iter().all(|&r| left[index(r)]))
+                    .collect();
+            settle_children(children, ctx, budget, taken, out);
             return;
         }
         // The last pass has no next core to pick.
@@ -1255,19 +1257,61 @@ fn settle(
         core = next;
     }
     let mut tree = spanning_tree(&regions, &links);
-    let Some(costliest) = (0..tree.len()).max_by(|&a, &b| tree[a].2.total_cmp(&tree[b].2)) else {
+    if tree.is_empty() {
         return;
+    }
+    // `spanning_tree` builds in ascending cost order, so `pop()` removes the costliest edge.
+    // Keep cutting when a cut only peels a single leaf off a large group; refitting N-1 regions
+    // repeats nearly the same failed fit until the budget runs out.
+    let mut halves = loop {
+        tree.pop();
+        let parts = components(&regions, &tree, |_| 0);
+        let nontrivial = parts.iter().filter(|(rs, _)| rs.len() >= 2).count();
+        let largest = parts.iter().map(|(rs, _)| rs.len()).max().unwrap_or(0);
+        if tree.is_empty()
+            || nontrivial >= 2
+            || regions.len() < 4
+            || largest * 4 <= regions.len() * 3
+        {
+            break parts;
+        }
     };
-    tree.swap_remove(costliest);
-    let halves = components(&regions, &tree, |_| 0);
+    halves.sort_by_key(|(rs, _)| std::cmp::Reverse(ctx.mass(rs)));
     let mut side = vec![0usize; regions.len()];
     for (k, (rs, _)) in halves.iter().enumerate() {
         for &r in rs {
             side[index(r)] = k;
         }
     }
-    for (rs, ls) in components(&regions, &links, |r| side[index(r)]) {
-        settle(rs, ls, ctx, budget, taken, out);
+    let children: Vec<(Vec<u32>, Vec<Link>)> = components(&regions, &links, |r| side[index(r)])
+        .into_iter()
+        .filter(|(rs, _)| rs.len() >= 2)
+        .collect();
+    settle_children(children, ctx, budget, taken, out);
+}
+
+/// Settles independent child groups largest-first, giving each a proportional share of the
+/// remaining fit budget so one branch cannot starve another; unused budget returns to the pool.
+fn settle_children(
+    mut children: Vec<(Vec<u32>, Vec<Link>)>,
+    ctx: &Ctx,
+    budget: &mut usize,
+    taken: &mut Vec<u32>,
+    out: &mut Vec<(Vec<u32>, Gradient)>,
+) {
+    children.sort_by_key(|(rs, _)| std::cmp::Reverse(ctx.mass(rs)));
+    let mut rem_n: usize = children.iter().map(|(rs, _)| rs.len()).sum();
+    for (rs, ls) in children {
+        if *budget == 0 {
+            break;
+        }
+        let n = rs.len();
+        let share = ((*budget * n).div_ceil(rem_n.max(1))).clamp(1, *budget);
+        rem_n = rem_n.saturating_sub(n);
+        *budget -= share;
+        let mut child_budget = share;
+        settle(rs, ls, ctx, &mut child_budget, taken, out);
+        *budget += child_budget;
     }
 }
 
@@ -3265,6 +3309,28 @@ mod tests {
         for y in 0..80 {
             assert_eq!(seg.region[y * 120 + 5], left, "left half is one region");
         }
+    }
+
+    #[test]
+    fn leaf_peeling_does_not_starve_sibling_gradient_halves() {
+        // Two opposite-direction gradient halves (left & right) joined by a weak link, with
+        // extra outlier strips attached as leaves on the left so a naive one-edge cut would
+        // burn fits peeling single leaves instead of splitting the two halves.
+        let (a, b) = ([30.0, 50.0, 180.0], [230.0, 190.0, 80.0]);
+        let r = raster(160, 80, |x, y| {
+            if x < 80.0 {
+                mix(a, b, y / 80.0)
+            } else {
+                mix(b, a, (x - 80.0) / 80.0)
+            }
+        });
+        let (mut seg, palette) = banded(&r, 10, Some(80));
+        let fills = apply(&mut seg, &palette, &r, &r);
+        let left = seg.region[40 * 160 + 10];
+        let right = seg.region[40 * 160 + 150];
+        assert_ne!(left, right, "halves stay separate");
+        assert!(fills[left as usize].is_some(), "left half settles");
+        assert!(fills[right as usize].is_some(), "right half settles");
     }
 
     #[test]
