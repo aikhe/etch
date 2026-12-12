@@ -87,10 +87,23 @@ pub struct Shaping {
 impl Shaping {
     pub fn from_params(p: &Params) -> Self {
         Self {
-            sigma: 0.4 + 2.5 * p.smooth,
+            sigma: Self::sigma(p.smooth),
             fit_tol: p.fit_tol,
             corner_cos: p.corner_cos,
         }
+    }
+
+    fn sigma(smooth: f32) -> f32 {
+        0.4 + 2.5 * smooth
+    }
+
+    /// Strong fairing can erase a narrow bend before Ultra's edge polish sees it.
+    /// Where the raster locates the edge reliably, keep only a quarter of the
+    /// extra smoothing above the Photo default. Unresolved seams keep the full setting.
+    fn photo_edge(mut self, placed_fraction: f32) -> Self {
+        let extra = (self.sigma - Self::sigma(0.5)).max(0.0);
+        self.sigma -= 0.75 * placed_fraction * extra;
+        self
     }
 }
 
@@ -139,6 +152,7 @@ pub fn shape_all(
     palette: &[[u8; 3]],
     fills: &[Option<Gradient>],
     s: Shaping,
+    ultra_photo: bool,
 ) -> Vec<Shape> {
     // A side's paint at a point: its gradient there, or its flat palette color.
     let paint = |region: u32, p: P| -> [f32; 3] {
@@ -156,7 +170,8 @@ pub fn shape_all(
             .collect();
         let (target, chain_s) = if c.left != NONE && c.right != NONE {
             let sides = |p: P| (paint(c.left, p), paint(c.right, p));
-            let target = subpixel(c, &lattice, seg, raster, &sides);
+            let (target, placed) = subpixel(c, &lattice, seg, raster, &sides);
+            let s = if ultra_photo { s.photo_edge(placed) } else { s };
             let chain_s = if lattice.len() >= SOFT_SEAM_MIN_LEN
                 && (fills[c.left as usize].is_some() || fills[c.right as usize].is_some())
             {
@@ -203,14 +218,15 @@ fn snapped(prim: Primitive, clockwise: bool) -> Shape {
 /// Moves each interior lattice vertex along its normal onto the 50% crossing between the two
 /// region colors. Pixels are projected onto the color axis `b - a` (0 at `a`, 1 at `b`), the
 /// projection is bilinearly interpolated between pixel centers, and the crossing nearest the
-/// lattice vertex is found by a short march along the normal.
+/// lattice vertex is found by a short march along the normal. Also returns the
+/// fraction of movable vertices with a resolved crossing.
 fn subpixel(
     c: &Chain,
     lattice: &[P],
     seg: &Segmentation,
     raster: &Raster,
     sides: &dyn Fn(P) -> ([f32; 3], [f32; 3]),
-) -> Vec<P> {
+) -> (Vec<P>, f32) {
     let mut out = lattice.to_vec();
     let (w, h) = (raster.width as i64, raster.height as i64);
     const STEP: f32 = 0.125;
@@ -221,6 +237,8 @@ fn subpixel(
     } else {
         1..n.saturating_sub(1)
     };
+    let movable = range.len();
+    let mut placed = 0;
     for i in range {
         let (ca, cb) = sides(lattice[i]);
         let axis = [cb[0] - ca[0], cb[1] - ca[1], cb[2] - ca[2]];
@@ -280,6 +298,7 @@ fn subpixel(
         let nrm = [-t[1] / tl, t[0] / tl];
         if let Some(p) = coverage_crossing(lattice[i], nrm, &own) {
             out[i] = p;
+            placed += 1;
             continue;
         }
         let at = |s: f32| sample(lattice[i][0] + nrm[0] * s, lattice[i][1] + nrm[1] * s);
@@ -298,9 +317,10 @@ fn subpixel(
         }
         if let Some(off) = best {
             out[i] = add(lattice[i], scale(nrm, off));
+            placed += 1;
         }
     }
-    out
+    (out, placed as f32 / movable.max(1) as f32)
 }
 
 /// Pixels on each side of a lattice vertex summed by `coverage_crossing`.
@@ -1035,7 +1055,8 @@ mod tests {
             .iter()
             .map(|p| [p[0] as f32, p[1] as f32])
             .collect();
-        let moved = subpixel(chain, &lattice, &seg, &raster, &|_| ([0.0; 3], [255.0; 3]));
+        let (moved, placed) = subpixel(chain, &lattice, &seg, &raster, &|_| ([0.0; 3], [255.0; 3]));
+        assert_eq!(placed, 1.0);
         for p in &moved[1..moved.len() - 1] {
             assert!((p[0] - 4.7).abs() < 0.12, "x = {}", p[0]);
         }
@@ -1066,6 +1087,72 @@ mod tests {
             from = s.end();
         }
         out
+    }
+
+    #[test]
+    fn ultra_photo_preserves_fine_bends_at_max_smoothing() {
+        // A gently rippled, antialiased edge. Measure against its analytic position,
+        // not the stair-stepped pixel labels or a particular SVG serialization.
+        let edge = |y: f32| 12.0 + 1.5 * (y * std::f32::consts::TAU / 12.0).sin();
+        let mut rgb = Vec::new();
+        let rows: Vec<String> = (0..48)
+            .map(|y| {
+                let x_edge = edge(y as f32 + 0.5);
+                (0..24)
+                    .map(|x| {
+                        let coverage = (x as f32 + 1.0 - x_edge).clamp(0.0, 1.0);
+                        rgb.push([(255.0 * coverage).round() as u8; 3]);
+                        if coverage < 0.5 { 'a' } else { 'b' }
+                    })
+                    .collect()
+            })
+            .collect();
+        let seg = seg_from(&rows.iter().map(String::as_str).collect::<Vec<_>>());
+        let mesh = build(&seg);
+        let raster = Raster {
+            width: 24,
+            height: 48,
+            rgb,
+            opaque: vec![true; 24 * 48],
+        };
+        let shared = mesh.chains.iter().position(|c| c.right != NONE).unwrap();
+        let shape = |ultra_photo| {
+            let s = Shaping {
+                sigma: Shaping::sigma(1.0),
+                fit_tol: 0.448,
+                corner_cos: 0.45,
+            };
+            shape_all(
+                &mesh,
+                &seg,
+                &raster,
+                &[[0; 3], [255; 3]],
+                &[None, None],
+                s,
+                ultra_photo,
+            )
+            .swap_remove(shared)
+        };
+        let error = |s: &Shape| {
+            let pts = sample(&s.curve, 32);
+            pts.iter().map(|[x, y]| (x - edge(*y)).abs()).sum::<f32>() / pts.len() as f32
+        };
+        let (full, protected) = (error(&shape(false)), error(&shape(true)));
+        assert!(protected < full * 0.8, "{protected} vs {full}");
+    }
+
+    #[test]
+    fn photo_edge_keeps_default_smoothing_and_unresolved_seams() {
+        for smooth in [0.0, 0.5, 1.0] {
+            let s = Shaping {
+                sigma: Shaping::sigma(smooth),
+                ..shaping()
+            };
+            assert_eq!(s.photo_edge(0.0).sigma, s.sigma);
+            if smooth <= 0.5 {
+                assert_eq!(s.photo_edge(1.0).sigma, s.sigma);
+            }
+        }
     }
 
     #[test]

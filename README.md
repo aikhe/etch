@@ -42,6 +42,8 @@ Choose **Open image** or use the clipboard button below the thumbnail. On narrow
 
 Drag the divider to compare the original and the rendered SVG. The preview fits within 1800 × 1800 pixels and keeps trimmed shapes aligned. **Copy SVG** and **Download SVG** give you the original CLI output. Timings include native image decoding and tracing and exclude preview rendering.
 
+For fine detail in photos, choose **Photo** and **Ultra**. Above 50% smoothing, Etch applies less of the extra smoothing along edges it can locate in the source pixels. This preserves small bends in high-contrast contours while keeping the full smoothing setting on soft transitions.
+
 ## WebAssembly
 
 Needs the `wasm32-unknown-unknown` target and [`wasm-pack`](https://github.com/rustwasm/wasm-pack). Build an ES module into `pkg/`:

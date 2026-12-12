@@ -210,7 +210,15 @@ fn build(image: &Image, options: &Options) -> (Scene, Stats, Timer) {
     timer.lap("mesh");
 
     let shaping = curves::Shaping::from_params(&params);
-    let mut shapes = curves::shape_all(&mesh, &seg, &raster, &palette, &fills, shaping);
+    let mut shapes = curves::shape_all(
+        &mesh,
+        &seg,
+        &raster,
+        &palette,
+        &fills,
+        shaping,
+        preset == Preset::Photo && params.polish,
+    );
     timer.lap("curves");
     let polish_source = params.polish.then_some(&source);
     if let Some(src) = polish_source {
