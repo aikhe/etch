@@ -73,6 +73,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -95,20 +96,29 @@ jobs:
             exit 1
           fi
           notes="$RUNNER_TEMP/release.md"
-          cp ".github/releases/$TAG.md" "$notes"
-          printf '\n<details>\n<summary>Full changelog</summary>\n\n' >> "$notes"
           previous=$(gh release list --exclude-drafts --exclude-pre-releases \
             --json tagName,isLatest --jq '.[] | select(.isLatest) | .tagName')
           args=(-f tag_name="$TAG" -f target_commitish="$GITHUB_SHA")
           repo="https://github.com/$GITHUB_REPOSITORY"
           if [[ -n "$previous" ]]; then
             args+=(-f previous_tag_name="$previous")
+            range="$previous..$GITHUB_SHA"
             label="$previous...$TAG"
             url="$repo/compare/$previous...$GITHUB_SHA"
           else
+            range="$GITHUB_SHA"
             label="$TAG"
             url="$repo/commits/$GITHUB_SHA"
           fi
+          changes=$(git rev-list --count "$range")
+          authors=$(git shortlog -sne "$range" | wc -l)
+          change_word=changes
+          author_word=contributors
+          if [[ $changes == 1 ]]; then change_word=change; fi
+          if [[ $authors == 1 ]]; then author_word=contributor; fi
+          printf '**%s** · %s %s from %s %s\n\n' "$TAG" "$changes" "$change_word" "$authors" "$author_word" > "$notes"
+          cat ".github/releases/$TAG.md" >> "$notes"
+          printf '\n<details>\n<summary>Full changelog</summary>\n\n' >> "$notes"
           # The new tag does not exist while the release is a draft.
           gh api --method POST "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
             "${args[@]}" --jq '.body' | sed '/^\*\*Full Changelog\*\*:/d' >> "$notes"
