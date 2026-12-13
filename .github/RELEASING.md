@@ -5,7 +5,7 @@ The workspace version in `Cargo.toml` determines the tag and archive names. Tag 
 ## Prepare
 
 1. For subsequent releases, update `workspace.package.version`, run `cargo check --workspace`, and review the workspace entries in `Cargo.lock`.
-2. Add `.github/releases/vX.Y.Z.md` for the exact version. Include user-visible changes, known limitations, and any compatibility changes.
+2. Add `.github/releases/vX.Y.Z.md` for the exact version. Lead with a short summary and highlight user-visible changes in bullets. Include compatibility or signing caveats. The workflow appends GitHub-generated notes under a collapsed **Full changelog**.
 3. Open a PR. Changes to release notes, packaging, or the release workflow trigger the test and packaging jobs. Download each archive from the workflow run, extract it, and check the included sample on its target platform. Compare a flat icon, thin line drawing, and shaded image against their SVGs before signing off.
 
 ## Draft and publish

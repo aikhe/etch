@@ -94,5 +94,11 @@ jobs:
             echo "Tag $TAG already exists"
             exit 1
           fi
+          notes="$RUNNER_TEMP/release.md"
+          cp ".github/releases/$TAG.md" "$notes"
+          printf '\n<details>\n<summary>Full changelog</summary>\n\n' >> "$notes"
+          gh api --method POST "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
+            -f tag_name="$TAG" -f target_commitish="$GITHUB_SHA" --jq '.body' >> "$notes"
+          printf '\n[Commit history](https://github.com/%s/commits/%s)\n\n</details>\n' "$GITHUB_REPOSITORY" "$TAG" >> "$notes"
           gh release create "$TAG" dist/* --draft --target "$GITHUB_SHA" \
-            --title "Etch $TAG" --notes-file ".github/releases/$TAG.md"
+            --title "Etch $TAG" --notes-file "$notes"
