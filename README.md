@@ -49,6 +49,8 @@ Etch fits each boundary **once**. Adjacent regions traverse the same curve in op
 
 ### CLI
 
+The [v0.1.0 binaries](https://github.com/aikhe/etch/releases/tag/v0.1.0) are unsigned. The macOS build is not notarized.
+
 ```sh
 cargo install --locked --path crates/etch-cli
 etch input.png
