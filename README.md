@@ -1,120 +1,87 @@
 # Etch
 
-Pure-Rust raster-to-vector engine built on a planar shared-edge mesh: the `etch` library, CLI, and WebAssembly build (`etch-wasm`).
+Convert raster images into SVG and editable vector geometry. It builds a planar mesh from regions of similar color, then fits lines and cubic Bézier curves along their shared edges.
 
-The library has zero required dependencies. `rayon` is optional behind the default `parallel` feature.
+> Available as a [Rust library](#rust-library), [WebAssembly module](#webassembly), and [CLI](#cli).
 
-## How it works
+## Engine
 
-Every boundary between two regions is found once on the pixel-corner lattice, shaped once, and referenced by both neighbors. Adjacent shapes therefore share mathematically identical curves.
+Etch fits each boundary **once**. Adjacent regions traverse the same curve in opposite directions, so their contours still match after smoothing.
 
-| Stage | Module | What it does |
-| --- | --- | --- |
-| Color | `color.rs` | Oklab with an sRGB→linear LUT, plus `LumaChroma` (Rec.601 luma + Oklab a/b), which keeps sRGB anti-alias midpoints exact |
-| Preprocess | `preprocess.rs` | Image stats (top-k color coverage, edge density, Laplacian noise, transparency, 8×8 JPEG blockiness, coarse 4-bit color coverage) for `auto`, area downsampling to a per-detail pixel budget, edge-preserving bilateral passes (photo denoise, JPEG ringing on flat art, paper grain on cel/icon/line art) |
-| Palette | `quantize.rs` | De-blends anti-alias pixels to their nearer endpoint color, then Wu's 3D variance quantizer, weighted Lloyd in `LumaChroma`, a residual pass that gives small distinct features a slot, and Oklab merging |
-| Regions | `segment.rs` | Red-black (checkerboard) ICM on a contrast-sensitive Potts MRF, 4-connected union-find components, then a refine pass: anti-alias crumbs and bridges between two colors split pixel by pixel to the nearer side, near-duplicate colors merge, faint stipple and micro-holes absorb by area × contrast²; speck absorption under a region budget; unused palette entries are dropped |
-| Mesh | `mesh.rs` | Crack graph on the `(W+1)×(H+1)` lattice; junctions (degree ≥ 3, image corners) split it into chains stored once as `left < right`; each region gets an outer loop and hole loops of `(chain, reversed)` refs |
-| Curves | `curves.rs` | Per chain: coverage-sum subpixel placement (iso-crossing fallback), two-scale corner detection with non-maximum suppression, twicing Gaussian fairing, greedy G1 cubic fitting with data-tangent joints (max and RMS error bounds), near-straight cubics collapsed to lines |
-| Gradients | `gradients.rs` | Shaded and photo presets: neighbors whose shared border is soft in the source link up when one gradient fits their union. Each linked group settles on a robust core that merges into one gradient region; failing that, it splits at the weakest link of its maximum spanning tree. Then single regions with smooth shading upgrade. Each fit ranks a linear axis (principal direction of the color slope) and elliptical and circular radial centers (luma extremes, and the meeting point of the slope lines) by 2-stop fits, then solves 2–4 piecewise-linear stops exactly by least squares over binned moments. All comparisons are against the source's own noise floor |
-| Primitives | `primitives.rs` | Closed chains within 0.45 px of a circle, axis-aligned ellipse, or (rounded) rectangle, found from polygon moments, snap to it and emit `<circle>`, `<ellipse>`, `<rect rx>` |
-| Strokes | `strokes.rs` | Line art only: exact Felzenszwalb–Huttenlocher distance transform, Zhang–Suen thinning, junction-split centerlines recentered on their cross-sections, width from the cross-section plus anti-aliased rim coverage, emitted as round-capped `stroke` paths in place of the region's fill |
-| Polish | `polish.rs` | `ultra` only, against the unfiltered source. Chain points move along their normals toward the edge given by the source's coverage integral. Moves are smoothed and tapered to pinned junctions and corners, then refit. A move is kept only when a local exact-coverage render of the two sides beats the old curve by more than the segments it adds. Three damped passes run in parallel across chains. Then the finished scene is rasterized with exact area coverage and composited in paint order, and every solid color and gradient stop is refit by least squares. A fixed `--colors` palette is never changed |
-| SVG | `svg.rs` | Nesting tree, paint order, gradient backdrop and `<linearGradient>`/`<radialGradient>` defs (gradient-filled paths are ungrouped, in paint order), seam tuck (consecutive hidden chains refit as one offset run of the drawn curve), primitives, ink strokes, `<g id="color-rrggbb">` grouping, `--trim`, compact relative path data computed from rounded absolutes so shared edges serialize identically (see [Path data](#path-data)) |
+1. **Palette.** After [edge-preserving filtering](crates/etch/src/preprocess.rs), [Wu quantization and Lloyd refinement](crates/etch/src/quantize.rs) extract a palette from the image. A fixed palette bypasses palette extraction.
+2. **Regions.** [Segmentation](crates/etch/src/segment.rs) assigns palette colors using local contrast, then groups four-connected pixels of the same color. Where a single [linear or radial gradient](crates/etch/src/gradients.rs) fits several color bands, Etch merges them before tracing.
+3. **Geometry.** The [mesh](crates/etch/src/mesh.rs) stores each boundary as a chain of pixel edges. Outer contours and holes reference these chains by direction. The [curve fitter](crates/etch/src/curves.rs) estimates subpixel positions, pins corners, and fits lines and cubics. Matching outlines become [SVG primitives](crates/etch/src/primitives.rs). Thin ink can become [centerline strokes](crates/etch/src/strokes.rs).
+4. **Output.** The [scene builder](crates/etch/src/svg.rs) orders layers for SVG rendering. `stacked` overlaps hidden edges to suppress seams. `cutouts` preserves exact shared contours without overlap.
 
-### Layouts
+## Tracing parameters
 
-- `stacked` (default) paints back to front by nesting depth. A hole is dropped when its children cover it. Where a region abuts a sibling painted above it, its edge is offset up to 0.8 px under that sibling (capped by the sibling's thickness), so anti-aliasing cannot conflate into a hairline.
-  Fills next to an ink stroke reach under it to its centerline. Primitives are used for untucked single-loop shapes.
-- `cutouts` emits each region as an exact compound path (outer loop + holes, `evenodd`) built from the shared chains, with zero overlap. Renderers show faint conflation seams along shared edges, as with any abutting-shape SVG. Only isolated islands become primitives, so exact shared edges stay exact. Line art is not stroked in this layout.
+`--preset auto` (default) selects a preset from image statistics. These [defaults](crates/etch/src/options.rs) apply at `normal` detail.
 
-## WebAssembly
+| Preset    | Max colors | Base fit tolerance | Processing                         |
+| --------- | ---------: | -----------------: | ---------------------------------- |
+| `icon`    |         16 |            0.90 px | Low smoothing                      |
+| `lineart` |          6 |            0.50 px | Centerline strokes in stacked mode |
+| `cel`     |         24 |            0.50 px | Merging of near-identical fills    |
+| `shaded`  |         48 |            0.65 px | Gradient fitting                   |
+| `photo`   |         80 |            0.80 px | Denoising and gradient fitting     |
 
-Needs the `wasm32-unknown-unknown` target and [`wasm-pack`](https://github.com/rustwasm/wasm-pack). Build an ES module into `pkg/`:
+### Overrides and SVG output
 
-```powershell
-wasm-pack build crates/etch-wasm --target web --release --out-dir ../../pkg
+| CLI option                 | Values                                     | Effect                                                                                                                |
+| -------------------------- | ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------- |
+| `--detail`                 | `low`, `normal` (default), `high`, `ultra` | Sets pixel and region budgets and curve tolerance. `ultra` adds [source-based refinement](crates/etch/src/polish.rs). |
+| `--colors`                 | 2–256 or a comma-separated hex palette     | Caps palette size or fixes the colors.                                                                                |
+| `--smooth`                 | 0–1                                        | Controls curve smoothing from sharp to smooth.                                                                        |
+| `--max-paths`              | Region count                               | Limits regions during segmentation. Final SVG path count can differ.                                                  |
+| `--gradients`, `--strokes` | `on` or `off`                              | Override gradient fitting and centerline extraction independently. Strokes require `stacked`.                         |
+| `--flat`                   | Flag                                       | Disables both gradients and centerline strokes.                                                                       |
+| `--bg`                     | `fill` (default), `remove`, `keep`         | Draws a backdrop, removes it, or traces it as shapes.                                                                 |
+| `--layout`                 | `stacked` (default), `cutouts`             | Selects overlapping layers or non-overlapping fills.                                                                  |
+| `--seam`                   | `tuck` (default), `stroke`, `none`         | Extends hidden edges, adds matching strokes, or disables seam treatment in stacked mode.                              |
+| `--trim`                   | Flag                                       | Crops the SVG viewBox to visible geometry.                                                                            |
+| `--scale` or `--width`     | Positive factor or width in pixels         | Scales the SVG proportionally. Mutually exclusive.                                                                    |
+| `--precision`              | 0–4 (default 2)                            | Sets decimal places for SVG coordinates.                                                                              |
+| `--minify`                 | Flag                                       | Compacts SVG markup without changing path geometry.                                                                   |
+
+[Rust](crates/etch/src/options.rs) uses `background`, `max_paths`, and `sizing`. [WebAssembly](crates/etch-wasm/src/types.d.ts) uses `background`, `maxPaths`, and booleans for toggles. Seam treatment is fixed to `tuck` in WebAssembly.
+
+## Interfaces
+
+### CLI
+
+```sh
+cargo install --locked --path crates/etch-cli
+etch input.png
+etch photo.jpg -p photo -d ultra --timings
 ```
 
-```ts
-import init, { traceSvg, traceScene } from "./pkg/etch_wasm.js";
+The [CLI](crates/etch-cli/src/main.rs) writes `<input>.svg` by default. `--timings` reports stage timings and geometry counts on stderr.
+
+### Rust library
+
+```rust
+let image = etch::Image::new(width, height, rgba)?;
+let (trace, scene) = etch::trace_with_scene(&image, &etch::Options::default());
+```
+
+The [library](crates/etch/src/lib.rs) accepts straight-alpha RGBA8. `trace.svg` contains the document. Multiply scene coordinates by `scene.scale` to get source pixels.
+
+### WebAssembly
+
+```js
+import init, { traceScene } from "./pkg/etch_wasm.js";
 
 await init();
-const { data, width, height } = context.getImageData(0, 0, canvas.width, canvas.height);
-const { svg, stats } = traceSvg(data, width, height, { preset: "auto", minify: true });
-const { palette, scene } = traceScene(data, width, height, { colors: ["#111827", "#fff"] });
+const { data, width, height } = imageData;
+const { svg, scene } = traceScene(data, width, height, { preset: "auto" });
 ```
 
-- Options mirror the CLI flags in camelCase. Use booleans for `gradients` and `strokes` to override the preset. Invalid values throw a message string.
-- `scene` holds paint-ordered layers, gradients and path segments in source image pixels. Fill subpaths are closed; items with a `stroke` width are open paths.
-- All types are in the generated `pkg/etch_wasm.d.ts`.
-- Both exports are synchronous. In browsers, call them from a Web Worker to keep the UI responsive. The portable package above runs on one thread.
+The bindings return geometry in source pixels. [Build and threading](docs/web.md) · [TypeScript definitions](crates/etch-wasm/src/types.d.ts)
 
-### Threaded WASM
+## Feedback & Bug Reports
 
-The optional `threads` feature enables Rayon through [wasm-bindgen-rayon](https://docs.rs/wasm-bindgen-rayon/). Building the threaded package requires nightly Rust with `rust-src` to rebuild the standard library with atomics:
+Found a tracing artifact, a missing option, or a crash? [Open an issue](https://github.com/aikhe/etch/issues/new) with your OS, Etch version (`etch --version` for the CLI), and a minimal reproduction. For rendering issues, include the source image and generated SVG if you can share them.
 
-```powershell
-rustup toolchain install nightly --profile minimal --component rust-src --target wasm32-unknown-unknown
-$env:RUSTUP_TOOLCHAIN = "nightly"
-$env:RUSTFLAGS = "-C target-feature=+atomics,+bulk-memory,+mutable-globals -C link-arg=--shared-memory -C link-arg=--max-memory=4294967296 -C link-arg=--import-memory -C link-arg=--export=__wasm_init_tls -C link-arg=--export=__tls_size -C link-arg=--export=__tls_align -C link-arg=--export=__tls_base"
-wasm-pack build crates/etch-wasm --target web --release --out-dir ../../pkg-threaded -- --features threads -Zbuild-std=std,panic_abort
-```
+## License
 
-For a threaded browser app, serve both packages (including `pkg-threaded/snippets/`) from the same origin over HTTPS or localhost. Enable [cross-origin isolation](https://developer.mozilla.org/en-US/docs/Web/API/Window/crossOriginIsolated) with `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`. When `crossOriginIsolated` and `SharedArrayBuffer` are available, load `pkg-threaded/etch_wasm.js` in a worker and await `init()` and `initThreadPool(n)` once before tracing. Otherwise, or if pool startup fails, use the portable package in a fresh worker. The host application handles this selection.
-
-## CLI
-
-Accepts PNG, JPEG, WebP, BMP, GIF, and TIFF inputs and honors EXIF orientation automatically.
-
-```powershell
-cargo build --release -p etch-cli
-.\target\release\etch.exe input.png                      # writes input.svg
-.\target\release\etch.exe -p cel -d ultra -o out.svg input.png
-.\target\release\etch.exe --layout cutouts --trim -o cutout.svg input.png
-.\target\release\etch.exe --width 512 --precision 1 -o web.svg input.webp
-.\target\release\etch.exe --minify -o small.svg input.png
-.\target\release\etch.exe -c "#111827,#3b82f6,#fff" -o palette.svg input.png
-.\target\release\etch.exe a.png b.png c.png -o out\     # traced in parallel
-```
-
-| Flag | Meaning |
-| --- | --- |
-| `-o, --out` | SVG file, `-` for stdout, or a directory for several inputs. Default `<input>.svg` |
-| `-p, --preset` | `auto` (default), `icon`, `lineart`, `cel`, `shaded`, `photo` |
-| `-d, --detail` | `low`, `normal` (default), `high`, `ultra` |
-| `-c, --colors` | Max colors `2..=256`, or a fixed hex palette |
-| `-s, --smooth` | Curve smoothing `0..=1` |
-| `--bg` | `fill` (backdrop rect, default), `remove` (transparent), `keep` (trace as shapes) |
-| `--layout` | `stacked` (default) or `cutouts` |
-| `--flat` | Solid fills only: no gradients, and no centerline strokes for line art |
-| `--gradients on\|off`, `--strokes on\|off` | Override the preset independently. `--flat` disables both and cutouts never use strokes |
-| `--trim` | Crop the viewBox to the exact bounds of the drawn shapes |
-| `--scale` | Multiply output SVG coordinates and viewBox by a positive factor |
-| `--width` | Scale output SVG proportionally to a target width in pixels (conflicts with `--scale`) |
-| `--precision` | Decimal places for SVG coordinates `0..=4` (default `2`) |
-| `--minify` | Compact markup: no newlines or group ids, `#rgb` colors where exact, no zero `x`/`y`, and a lone item carries its own fill instead of a group |
-| `--max-paths` | Region budget; small regions merge until it fits |
-| `--seam` | Stacked seam treatment: `tuck` (default, offsets hidden edges under the shape on top), `stroke` (thin same-color stroke along those edges), `none` |
-| `-t, --timings` | Per-stage timings and stats on stderr |
-
-### Path data
-
-Every coordinate is rounded to `--precision` first, and commands are relative offsets between those rounded points, so output never drifts and shared edges always match. On top of that:
-
-- Axis-aligned lines use `h`/`v`, and repeated commands drop their letter.
-- A cubic whose first handle exactly mirrors the previous cubic's second handle uses `s`.
-- A closed subpath's final line back to its start is left to `z`.
-- A later subpath in the same path moves with a relative `m` when that is shorter, and its extra pairs are implicit `l`.
-- Numbers skip separators the grammar does not need: `-` always starts a number, and so does `.` after a number that already has one (`1.5.5` is `1.5 .5`).
-
-These change how the rounded geometry is written, never the geometry itself. `--minify` changes markup only, never path data.
-
-### Gradients
-
-Gradient geometry is written in `userSpaceOnUse` coordinates. Linear gradients use `x1 y1 x2 y2`. Radial gradients use a unit circle mapped through `gradientTransform`, so they can be elliptical and rotated. Stops are sorted with offsets in `0..1` at 4 decimals. `objectBoundingBox` units are not used: resvg resolves them against a path's control-point bounds while browsers use its tight bounds, so the same gradient would render differently.
-
-### Line art strokes
-
-With `-p lineart`, stacked layout, and without `--flat`, each thin ink region is skeletonized. A region becomes strokes only when they redraw it: its ink is at most 12 px wide, its centerlines are at least 3× longer than wide (not a blob), at most 10% of their length lies in stubs between nearby junctions (dense crossings), and the redrawn strokes disagree with at most 15% of its pixels. Otherwise it stays a filled shape.
-
+[MIT](LICENSE)
