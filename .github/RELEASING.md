@@ -8,6 +8,8 @@ The workspace version in `Cargo.toml` determines the tag and archive names. Tag 
 2. Add `.github/releases/vX.Y.Z.md` for the exact version. Lead with a short summary and highlight user-visible changes in bullets. Include compatibility or signing caveats. The workflow appends GitHub-generated notes under a collapsed **Full changelog**.
 3. Open a PR. Changes to release notes, packaging, or the release workflow trigger the test and packaging jobs. Download each archive from the workflow run, extract it, and check the included sample on its target platform. Compare a flat icon, thin line drawing, and shaded image against their SVGs before signing off.
 
+The changelog compares the latest published stable tag with the tested commit. For the first release it links to the full history through that commit. Using the commit SHA keeps the link valid before the new tag exists.
+
 ## Draft and publish
 
 1. Merge the reviewed release changes. Under **Actions → CLI release → Run workflow**, select `main`. Leave the draft box unchecked for an artifacts-only rehearsal. Check it to prepare an unpublished GitHub Release after all checks pass.
