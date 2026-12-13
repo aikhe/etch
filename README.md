@@ -95,6 +95,7 @@ cargo build --release -p etch-cli
 | `--precision` | Decimal places for SVG coordinates `0..=4` (default `2`) |
 | `--minify` | Compact markup: no newlines or group ids, `#rgb` colors where exact, no zero `x`/`y`, and a lone item carries its own fill instead of a group |
 | `--max-paths` | Region budget; small regions merge until it fits |
+| `--seam` | Stacked seam treatment: `tuck` (default, offsets hidden edges under the shape on top), `stroke` (thin same-color stroke along those edges), `none` |
 | `-t, --timings` | Per-stage timings and stats on stderr |
 
 ### Path data

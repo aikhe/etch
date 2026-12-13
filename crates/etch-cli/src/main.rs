@@ -80,7 +80,7 @@ struct Cli {
     max_paths: Option<usize>,
 
     /// Seam treatment for stacked layout: tuck, stroke, or none
-    #[arg(long, default_value = "tuck", hide = true)]
+    #[arg(long, default_value = "tuck")]
     seam: Seam,
 
     /// Print per-stage timings to stderr
