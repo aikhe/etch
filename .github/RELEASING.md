@@ -1,6 +1,6 @@
 ﻿# CLI releases
 
-The workspace version in `Cargo.toml` determines the tag and archive names. The first release is `v0.1.0`. The workflow never publishes automatically.
+The workspace version in `Cargo.toml` determines the tag and archive names. Tag `v0.1.0` produces archives such as `etch-0.1.0-windows-x64.zip`. The workflow never publishes automatically.
 
 ## Prepare
 

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -58,7 +59,12 @@ def main():
         ["rustc", "-vV"], text=True).splitlines() if line.startswith("host:"))
     windows = "windows" in host
     binary = "etch.exe" if windows else "etch"
-    name = f"etch-v{version}-{host}"
+    platform = {
+        "x86_64-pc-windows-msvc": "windows-x64",
+        "x86_64-unknown-linux-gnu": "linux-x64",
+        "aarch64-apple-darwin": "macos-arm64",
+    }.get(host, host)
+    name = f"etch-{version}-{platform}"
     target = Path(metadata["target_directory"])
     output = target / "dist"
     output.mkdir(exist_ok=True)
@@ -83,6 +89,10 @@ def main():
     checksum = f"{digest}  {archive.name}\n"
     archive.with_name(archive.name + ".sha256").write_bytes(checksum.encode())
     print(checksum, end="")
+    if "GITHUB_OUTPUT" in os.environ:
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output_file:
+            print(f"name={name}", file=output_file)
+            print(f"archive={archive.name}", file=output_file)
 
 
 if __name__ == "__main__":
