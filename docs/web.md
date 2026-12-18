@@ -35,7 +35,7 @@ export function vectorize({ data, width, height }) {
 }
 ```
 
-`vectorize` accepts Canvas `ImageData`. Both tracing functions expect a `Uint8Array` or `Uint8ClampedArray` of exactly `4 × width × height` bytes in straight-alpha RGBA order. Alpha below 128 is transparent. Invalid dimensions, buffer lengths, or option values throw a message string.
+`vectorize` accepts Canvas `ImageData`. Both tracing functions expect a `Uint8Array` or `Uint8ClampedArray` of exactly `4 × width × height` bytes in straight-alpha RGBA order. Alpha below 128 is transparent (except with `preset: "pixel"`, which preserves semi-transparent `1..=254` alpha via `fill-opacity` and `paint.opacity` and treats only alpha `0` as transparent). Invalid dimensions, buffer lengths, or option values throw a message string.
 
 ### Options
 
@@ -45,14 +45,15 @@ The [tracing parameters](../README.md#tracing-parameters) map to [`TraceOptions`
 | --- | ---------- |
 | `--colors` | `colors: 16` or `colors: ["#111827", "#fff"]` |
 | `--bg`, `--max-paths` | `background`, `maxPaths` |
+| `--pixel-size` | `pixelSize: 4` or `pixelSize: 4.5` |
 | `--gradients`, `--strokes` | Boolean overrides. `flat: true` disables both. |
-| `--seam` | Stacked output uses `tuck`. No JavaScript override. |
+| `--seam` | `seam: "tuck"`, `"stroke"`, or `"none"` |
 
 ### Scene geometry
 
 `scene.layers` follows paint order. Each layer has a solid color or an index into `scene.gradients`. Items contain subpaths of lines and cubic Béziers. A null `stroke` denotes a closed fill. A numeric `stroke` gives the width of an open path.
 
-Coordinates and widths are in source pixels. `trim`, `scale`, `width`, `precision`, and `minify` affect only the SVG string. For example, `width: 512` changes the exported SVG width while `scene.width` retains the input width.
+Coordinates and widths are in source pixels. `trim`, `scale`, `width`, `precision`, and `minify` affect only the SVG string (except with `preset: "pixel"`, where `precision: 0` also omits half-pixel tucks and seam strokes from `scene`). For example, `width: 512` changes the exported SVG width while `scene.width` retains the input width.
 
 ## Threaded build
 
