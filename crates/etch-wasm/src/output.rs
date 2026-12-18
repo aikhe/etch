@@ -63,6 +63,7 @@ impl From<&Stats> for StatsDto {
                 Preset::Cel => "cel",
                 Preset::Shaded => "shaded",
                 Preset::Photo => "photo",
+                Preset::Pixel => "pixel",
             },
             work_width: s.work_size.0,
             work_height: s.work_size.1,
@@ -81,15 +82,30 @@ type Point = [f64; 2];
 
 /// Maps processing-space lengths and points to source pixels.
 #[derive(Clone, Copy)]
-struct ToSource(f64);
+enum ToSource {
+    Uniform(f64),
+    /// Exact `(width, height)` over `(grid_w, grid_h)`, dividing last so grid edges land exactly.
+    Grid {
+        w: f64,
+        h: f64,
+        gw: f64,
+        gh: f64,
+    },
+}
 
 impl ToSource {
     fn length(self, v: f32) -> f64 {
-        f64::from(v) * self.0
+        match self {
+            Self::Uniform(s) => f64::from(v) * s,
+            Self::Grid { w, h, gw, gh } => f64::from(v) * 0.5 * (w / gw + h / gh),
+        }
     }
 
     fn point(self, p: P) -> Point {
-        p.map(|v| self.length(v))
+        match self {
+            Self::Uniform(s) => [f64::from(p[0]) * s, f64::from(p[1]) * s],
+            Self::Grid { w, h, gw, gh } => [f64::from(p[0]) * w / gw, f64::from(p[1]) * h / gh],
+        }
     }
 }
 
@@ -104,7 +120,15 @@ struct SceneDto {
 
 impl From<&Scene> for SceneDto {
     fn from(scene: &Scene) -> Self {
-        let to = ToSource(f64::from(scene.scale));
+        let to = match scene.grid.filter(|&(w, h)| w > 0 && h > 0) {
+            Some((gw, gh)) => ToSource::Grid {
+                w: f64::from(scene.width),
+                h: f64::from(scene.height),
+                gw: f64::from(gw),
+                gh: f64::from(gh),
+            },
+            None => ToSource::Uniform(f64::from(scene.scale)),
+        };
         Self {
             width: scene.width,
             height: scene.height,
@@ -122,14 +146,27 @@ impl From<&Scene> for SceneDto {
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 enum PaintDto {
-    Solid { color: String },
-    Gradient { index: usize },
+    Solid {
+        color: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        opacity: Option<f64>,
+    },
+    Gradient {
+        index: usize,
+    },
 }
 
 impl From<Paint> for PaintDto {
     fn from(paint: Paint) -> Self {
         match paint {
-            Paint::Solid(c) => Self::Solid { color: hex(c) },
+            Paint::Solid(c) => Self::Solid {
+                color: hex(c),
+                opacity: None,
+            },
+            Paint::Rgba([r, g, b, a]) => Self::Solid {
+                color: hex([r, g, b]),
+                opacity: (a < 255).then(|| f64::from(a) / 255.0),
+            },
             Paint::Gradient(index) => Self::Gradient { index },
         }
     }
@@ -346,6 +383,7 @@ mod tests {
             width: 100,
             height: 50,
             scale: 2.5,
+            grid: None,
             background: Some(Paint::Gradient(0)),
             layers: vec![
                 Layer {
@@ -467,5 +505,47 @@ mod tests {
                 ]
             })
         );
+    }
+
+    #[test]
+    fn non_square_grid_scales_axes_independently() {
+        let scene = Scene {
+            width: 80,
+            height: 60,
+            scale: 80.0 / 18.0,
+            grid: Some((18, 13)),
+            background: None,
+            layers: vec![Layer {
+                paint: Paint::Solid([0; 3]),
+                items: vec![Item {
+                    subpaths: vec![Curve {
+                        start: [0.0, 0.0],
+                        segs: vec![Seg::Line([18.0, 13.0])],
+                    }],
+                    evenodd: false,
+                    stroke: None,
+                    prim: None,
+                }],
+            }],
+            gradients: Vec::new(),
+            palette: vec![[0; 3]],
+        };
+        let dto = serde_json::to_value(SceneDto::from(&scene)).unwrap();
+        let to = &dto["layers"][0]["items"][0]["subpaths"][0]["segs"][0]["to"];
+        assert_eq!(to, &json!([80.0, 60.0]));
+    }
+
+    #[test]
+    fn semi_transparent_paint_emits_opacity_while_opaque_omits_it() {
+        let opaque =
+            serde_json::to_value(PaintDto::from(Paint::Solid([0x11, 0x22, 0x33]))).unwrap();
+        assert_eq!(opaque, json!({ "kind": "solid", "color": "#112233" }));
+
+        let semi =
+            serde_json::to_value(PaintDto::from(Paint::Rgba([0x11, 0x22, 0x33, 0x80]))).unwrap();
+        assert_eq!(semi["kind"], "solid");
+        assert_eq!(semi["color"], "#112233");
+        let op = semi["opacity"].as_f64().unwrap();
+        assert!((op - 128.0 / 255.0).abs() < 1e-9);
     }
 }
