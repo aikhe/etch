@@ -4,6 +4,8 @@
 //! Potts MRF labeling → connected regions → crack-lattice mesh of shared chains → per-chain
 //! subpixel placement, smoothing and cubic fitting → stacked or cutout SVG.
 //!
+//! `Preset::Pixel` skips all of that and traces pixel art on its native grid.
+//!
 //! ```no_run
 //! let image = etch::Image::new(2, 1, vec![0, 0, 0, 255, 255, 255, 255, 255]).unwrap();
 //! let out = etch::trace(&image, &etch::Options::default());
@@ -16,6 +18,7 @@ mod gradients;
 mod mesh;
 mod options;
 mod par;
+mod pixel;
 mod polish;
 mod preprocess;
 mod primitives;
@@ -167,6 +170,9 @@ pub fn trace_with_scene(image: &Image, options: &Options) -> (Trace, Scene) {
 
 fn build(image: &Image, options: &Options) -> (Scene, Stats, Timer) {
     let mut timer = Timer::start();
+    if options.preset == Preset::Pixel {
+        return pixel::build(image, options, timer);
+    }
     let raster = preprocess::Raster::from_image(image);
     let image_stats = preprocess::analyze(&raster);
     let preset = match options.preset {

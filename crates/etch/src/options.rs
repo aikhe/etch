@@ -13,6 +13,15 @@ pub enum Preset {
     Cel,
     Shaded,
     Photo,
+    /// Pixel art, traced as square outlines on its native grid. Clean art is exact: the integer
+    /// upscale is detected and every color up to 65,535 is kept. Lossy images (`> 256` colors and
+    /// `>= 32` px per side) have upscaled or fractionally resized grids recovered when cell cores
+    /// are flat, and lossy inputs (`> 65,535` colors, recovered grids, or dense tiny-step noise)
+    /// use `detail` for palette size and mild denoising (`low`/`normal`, skipped for a fixed
+    /// palette). `Options::pixel_size` overrides the grid (`Some(1.0)` also disables lossy cleanup
+    /// up to 65,535 colors) and `Options::colors` overrides the palette. Ignores `smooth`,
+    /// `max_paths`, gradients, and centerline strokes. `Auto` never picks it.
+    Pixel,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -82,6 +91,9 @@ pub struct Options {
     pub preset: Preset,
     pub detail: Option<Detail>,
     pub colors: Option<Colors>,
+    /// Cell size in source pixels for `Preset::Pixel` (1.0 or more, may be fractional). `None`
+    /// detects the grid. Other presets ignore it.
+    pub pixel_size: Option<f32>,
     /// Curve smoothing, 0 (sharp) ..= 1 (smooth).
     pub smooth: Option<f32>,
     pub background: Background,
@@ -112,6 +124,7 @@ impl Default for Options {
             preset: Preset::default(),
             detail: None,
             colors: None,
+            pixel_size: None,
             smooth: None,
             background: Background::default(),
             layout: Layout::default(),
@@ -158,7 +171,8 @@ macro_rules! parse_enum {
 }
 
 parse_enum!(Preset, "auto" => Preset::Auto, "icon" => Preset::Icon, "lineart" => Preset::Lineart,
-    "cel" => Preset::Cel, "shaded" => Preset::Shaded, "photo" => Preset::Photo);
+    "cel" => Preset::Cel, "shaded" => Preset::Shaded, "photo" => Preset::Photo,
+    "pixel" => Preset::Pixel);
 parse_enum!(Detail, "low" => Detail::Low, "normal" => Detail::Normal, "high" => Detail::High,
     "ultra" => Detail::Ultra);
 parse_enum!(Background, "fill" => Background::Fill, "remove" => Background::Remove,
@@ -261,6 +275,8 @@ impl Params {
                 Preset::Cel | Preset::Auto => (24, 0.025, 10.0, 0.008, 0.4, 0.5, 0.55, false),
                 Preset::Shaded => (48, 0.018, 16.0, 0.010, 0.5, 0.65, 0.5, false),
                 Preset::Photo => (80, 0.015, 24.0, 0.014, 0.5, 0.8, 0.45, true),
+                // `pixel` only reads these to reduce a palette.
+                Preset::Pixel => (256, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, false),
             };
         // Flat-paint presets merge near-duplicate neighbors; gradient presets keep their bands,
         // and photos keep fine low-contrast detail that gradients then smooth.
@@ -269,6 +285,7 @@ impl Params {
             Preset::Cel | Preset::Auto => (0.045, 1.0),
             Preset::Shaded => (0.0, 0.3),
             Preset::Photo => (0.0, 0.04),
+            Preset::Pixel => (0.0, 0.0),
         };
         let (bridge_area, absorb_energy) = match detail {
             Detail::Low => (48, 1.6),
@@ -328,7 +345,7 @@ impl Params {
             fit_tol: fit_tol * fit_s,
             corner_cos,
             denoise,
-            texture: !denoise,
+            texture: !denoise && preset != Preset::Pixel,
             pixel_budget: budget,
             max_regions: options.max_paths.unwrap_or(regions).max(1),
             max_stroke: 12.0,
@@ -339,7 +356,7 @@ impl Params {
             strokes: !options.flat
                 && options.layout == Layout::Stacked
                 && options.strokes.unwrap_or(preset == Preset::Lineart),
-            polish: detail == Detail::Ultra,
+            polish: detail == Detail::Ultra && preset != Preset::Pixel,
         }
     }
 }
