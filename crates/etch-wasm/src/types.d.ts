@@ -1,6 +1,8 @@
 /** All fields are optional; `undefined` and `null` use the engine defaults. */
 export interface TraceOptions {
   preset?: Preset | null;
+  /** Cell size in source pixels for `pixel` (`>= 1`). Omitted detects the grid automatically. */
+  pixelSize?: number | null;
   detail?: "low" | "normal" | "high" | "ultra" | null;
   /** Maximum color count `2..=256`, or an exact palette of 1..=256 hex strings. */
   colors?: number | string[] | null;
@@ -8,6 +10,8 @@ export interface TraceOptions {
   smooth?: number | null;
   background?: "fill" | "remove" | "keep" | null;
   layout?: "stacked" | "cutouts" | null;
+  /** Seam treatment in stacked layout: `tuck` (default), `stroke`, or `none`. */
+  seam?: "tuck" | "stroke" | "none" | null;
   /** Solid fills only; overrides `gradients` and `strokes`. */
   flat?: boolean | null;
   /** Defaults to on for the `shaded` and `photo` presets. */
@@ -27,7 +31,7 @@ export interface TraceOptions {
   minify?: boolean | null;
 }
 
-export type Preset = "auto" | "icon" | "lineart" | "cel" | "shaded" | "photo";
+export type Preset = "auto" | "icon" | "lineart" | "cel" | "shaded" | "photo" | "pixel";
 
 export interface TraceStats {
   /** The preset used, with `auto` resolved. */
@@ -58,7 +62,8 @@ export type Point = [number, number];
 
 /**
  * The drawing in paint order, in source image pixels. The `trim`, `scale`, `width`, `precision`
- * and `minify` options shape the SVG text only.
+ * and `minify` options shape the SVG text only (except with `preset: "pixel"`, where
+ * `precision: 0` also omits half-pixel tucks and seam strokes from `scene`).
  */
 export interface Scene {
   width: number;
@@ -70,7 +75,7 @@ export interface Scene {
 }
 
 export type Paint =
-  | { kind: "solid"; color: string }
+  | { kind: "solid"; color: string; opacity?: number }
   /** `index` points into `Scene.gradients`. */
   | { kind: "gradient"; index: number };
 

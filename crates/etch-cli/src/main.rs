@@ -19,9 +19,13 @@ struct Cli {
     #[arg(short, long)]
     out: Option<PathBuf>,
 
-    /// auto, icon, lineart, cel, shaded, or photo. `auto` picks options per image
+    /// auto, icon, lineart, cel, shaded, photo, or pixel. `auto` picks options per image
     #[arg(short, long, default_value = "auto")]
     preset: Preset,
+
+    /// Cell size in source pixels for the pixel preset (>= 1; auto when omitted)
+    #[arg(long, value_name = "PX", value_parser = parse_pixel_size)]
+    pixel_size: Option<f32>,
 
     /// low, normal, high, or ultra
     #[arg(short, long)]
@@ -110,6 +114,13 @@ fn parse_positive(s: &str) -> Result<f32, String> {
     }
 }
 
+fn parse_pixel_size(s: &str) -> Result<f32, String> {
+    match s.parse::<f32>() {
+        Ok(v) if v.is_finite() && v >= 1.0 => Ok(v),
+        _ => Err(format!("`{s}` must be a number >= 1")),
+    }
+}
+
 fn parse_precision(s: &str) -> Result<u8, String> {
     match s.parse::<u8>() {
         Ok(v) if v <= 4 => Ok(v),
@@ -173,6 +184,7 @@ fn main() -> Result<()> {
     };
     let options = Options {
         preset: cli.preset,
+        pixel_size: cli.pixel_size,
         detail: cli.detail,
         colors: cli.colors.clone(),
         smooth: cli.smooth,
@@ -332,6 +344,30 @@ mod tests {
             "{}",
             &out.svg[..out.svg.len().min(200)]
         );
+    }
+
+    #[test]
+    fn cli_preset() {
+        let cli = Cli::try_parse_from(["etch", "a.png"]).unwrap();
+        assert_eq!(cli.preset, Preset::Auto);
+        let cli = Cli::try_parse_from(["etch", "-p", "pixel", "a.png"]).unwrap();
+        assert_eq!(cli.preset, Preset::Pixel);
+    }
+
+    #[test]
+    fn cli_pixel_size() {
+        let parse = |size: &str| {
+            Cli::try_parse_from(["etch", &format!("--pixel-size={size}"), "a.png"])
+                .map(|cli| cli.pixel_size)
+        };
+        assert_eq!(parse("4").unwrap(), Some(4.0));
+        assert_eq!(parse("4.5").unwrap(), Some(4.5));
+        let cli = Cli::try_parse_from(["etch", "a.png"]).unwrap();
+        assert_eq!(cli.pixel_size, None);
+        for size in ["0", "0.5", "-2", "NaN", "inf"] {
+            let error = parse(size).unwrap_err().to_string();
+            assert!(error.contains("must be a number >= 1"), "{size}: {error}");
+        }
     }
 
     #[test]

@@ -24,12 +24,20 @@ Etch fits each boundary **once**. Adjacent regions traverse the same curve in op
 | `cel`     |         24 |            0.50 px | Merging of near-identical fills    |
 | `shaded`  |         48 |            0.65 px | Gradient fitting                   |
 | `photo`   |         80 |            0.80 px | Denoising and gradient fitting     |
+| `pixel`   |      Exact |              Exact | 1:1 orthogonal pixel contours      |
+
+`pixel` must be set explicitly; `auto` never selects it. It writes one path per color (up to two with `--seam stroke`) and ignores `--smooth`, `--max-paths`, gradients, and centerline strokes. Very complex `stacked` images (over 512 colors or 16M total layer-box cells) fall back to `cutouts` with `shape-rendering="crispEdges"`.
+
+- **Clean lossless art** stays 1:1 exact on its native grid, with every unique color (including semi-transparent `1..=254` alpha pixels, emitted with `fill-opacity`) up to 65,535, and ignores `--detail`. Pass `--pixel-size 1` to keep exact colors on scale-1 shaded or gradient art (up to 65,535 colors) that would otherwise trigger lossy cleanup.
+- **Lossy art** (over 65,535 colors, recovered grids, or dense/ringing tiny-step noise) uses `--detail` for the default color cap (`low` 16, `normal` 48, `high` 96, `ultra` 256) and mild denoising at `low` and `normal` (only a fixed hex palette skips denoising; `--colors N` keeps it).
+- **Automatic grid recovery** runs on images at least 32 px per side with over 256 unique colors (searching up to 32 px pitch and promoting harmonics above that when interior lines are quiet), verifies that cell cores are flat so tilesets are not collapsed, tracks wandering cell boundaries onto real edge peaks (emitting exact source-pixel bounds when a grid drifts non-uniformly, or a compact native-grid `viewBox` for uniform fractional resizes). For fractionally resized images with 256 or fewer colors or irregular grids, pass `--pixel-size`.
 
 ### Overrides and SVG output
 
 | CLI option                 | Values                                     | Effect                                                                                                                |
 | -------------------------- | ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------- |
 | `--detail`                 | `low`, `normal` (default), `high`, `ultra` | Sets pixel and region budgets and curve tolerance. `ultra` adds [source-based refinement](crates/etch/src/polish.rs). |
+| `--pixel-size`             | Number ≥ 1, fractions allowed              | Sets the `pixel` cell size in source pixels. Omitted detects the grid automatically.                                  |
 | `--colors`                 | 2–256 or a comma-separated hex palette     | Caps palette size or fixes the colors.                                                                                |
 | `--smooth`                 | 0–1                                        | Controls curve smoothing from sharp to smooth.                                                                        |
 | `--max-paths`              | Region count                               | Limits regions during segmentation. Final SVG path count can differ.                                                  |
@@ -43,7 +51,7 @@ Etch fits each boundary **once**. Adjacent regions traverse the same curve in op
 | `--precision`              | 0–4 (default 2)                            | Sets decimal places for SVG coordinates.                                                                              |
 | `--minify`                 | Flag                                       | Compacts SVG markup without changing path geometry.                                                                   |
 
-[Rust](crates/etch/src/options.rs) uses `background`, `max_paths`, and `sizing`. [WebAssembly](crates/etch-wasm/src/types.d.ts) uses `background`, `maxPaths`, and booleans for toggles. Seam treatment is fixed to `tuck` in WebAssembly.
+[Rust](crates/etch/src/options.rs) uses `background`, `pixel_size`, `max_paths`, and `sizing`. [WebAssembly](crates/etch-wasm/src/types.d.ts) uses `background`, `pixelSize`, `maxPaths`, and booleans for toggles.
 
 ## Interfaces
 

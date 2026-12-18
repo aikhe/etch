@@ -22,11 +22,13 @@ enum Value {
 #[serde(rename_all = "camelCase", default)]
 pub struct RawOptions {
     preset: Option<Value>,
+    pixel_size: Option<Value>,
     detail: Option<Value>,
     colors: Option<Value>,
     smooth: Option<Value>,
     background: Option<Value>,
     layout: Option<Value>,
+    seam: Option<Value>,
     flat: Option<Value>,
     gradients: Option<Value>,
     strokes: Option<Value>,
@@ -53,6 +55,9 @@ impl TryFrom<RawOptions> for Options {
             (None, Some(w)) => Sizing::Width(w as f32),
             (None, None) => Sizing::Source,
         };
+        let pixel_size = number("pixelSize", raw.pixel_size, "a number >= 1", |v| {
+            (v as f32).is_finite() && v as f32 >= 1.0
+        })?;
         let smooth = number("smooth", raw.smooth, "a number in 0..=1", |v| {
             (0.0..=1.0).contains(&v)
         })?;
@@ -64,11 +69,13 @@ impl TryFrom<RawOptions> for Options {
         })?;
         Ok(Options {
             preset: keyword("preset", raw.preset)?.unwrap_or(defaults.preset),
+            pixel_size: pixel_size.map(|v| v as f32),
             detail: keyword("detail", raw.detail)?,
             colors: colors(raw.colors)?,
             smooth: smooth.map(|v| v as f32),
             background: keyword("background", raw.background)?.unwrap_or(defaults.background),
             layout: keyword("layout", raw.layout)?.unwrap_or(defaults.layout),
+            seam: keyword("seam", raw.seam)?.unwrap_or(defaults.seam),
             flat: flag("flat", raw.flat)?.unwrap_or(defaults.flat),
             gradients: flag("gradients", raw.gradients)?,
             strokes: flag("strokes", raw.strokes)?,
@@ -77,7 +84,6 @@ impl TryFrom<RawOptions> for Options {
             precision: precision.map_or(defaults.precision, |v| v as u8),
             sizing,
             minify: flag("minify", raw.minify)?.unwrap_or(defaults.minify),
-            seam: defaults.seam,
         })
     }
 }
@@ -146,7 +152,7 @@ fn hex_color(value: Value) -> Result<[u8; 3], String> {
 
 #[cfg(test)]
 mod tests {
-    use etch::{Background, Detail, Layout, Preset};
+    use etch::{Background, Detail, Layout, Preset, Seam};
     use serde_json::{Value as Json, json};
 
     use super::*;
@@ -159,8 +165,8 @@ mod tests {
     #[test]
     fn absent_and_null_fields_use_defaults() {
         let nulls = json!({
-            "preset": null, "detail": null, "colors": null, "smooth": null,
-            "flat": null, "gradients": null, "precision": null, "scale": null
+            "preset": null, "pixelSize": null, "detail": null, "colors": null, "smooth": null,
+            "seam": null, "flat": null, "gradients": null, "precision": null, "scale": null
         });
         for input in [json!(null), json!({}), nulls] {
             assert_eq!(parse(input), Ok(Options::default()));
@@ -170,21 +176,23 @@ mod tests {
     #[test]
     fn reads_every_field() {
         let options = parse(json!({
-            "preset": "lineart", "detail": "ultra", "colors": 12, "smooth": 0.5,
-            "background": "remove", "layout": "cutouts", "flat": true, "gradients": true,
-            "strokes": false, "trim": true, "maxPaths": 40, "precision": 0, "width": 512,
-            "minify": true
+            "preset": "lineart", "pixelSize": 4.5, "detail": "ultra", "colors": 12, "smooth": 0.5,
+            "background": "remove", "layout": "cutouts", "seam": "none", "flat": true,
+            "gradients": true, "strokes": false, "trim": true, "maxPaths": 40, "precision": 0,
+            "width": 512, "minify": true
         }))
         .unwrap();
         assert_eq!(
             options,
             Options {
                 preset: Preset::Lineart,
+                pixel_size: Some(4.5),
                 detail: Some(Detail::Ultra),
                 colors: Some(Colors::Max(12)),
                 smooth: Some(0.5),
                 background: Background::Remove,
                 layout: Layout::Cutouts,
+                seam: Seam::None,
                 flat: true,
                 gradients: Some(true),
                 strokes: Some(false),
@@ -193,11 +201,16 @@ mod tests {
                 precision: 0,
                 sizing: Sizing::Width(512.0),
                 minify: true,
-                ..Options::default()
             }
         );
+        let cells = parse(json!({ "pixelSize": 4 })).unwrap();
+        assert_eq!(cells.pixel_size, Some(4.0));
         let scaled = parse(json!({ "scale": 2.5 })).unwrap();
         assert_eq!(scaled.sizing, Sizing::Scale(2.5));
+        for (name, seam) in [("tuck", Seam::Tuck), ("stroke", Seam::Stroke)] {
+            let options = parse(json!({ "preset": "pixel", "seam": name })).unwrap();
+            assert_eq!((options.preset, options.seam), (Preset::Pixel, seam));
+        }
     }
 
     #[test]
@@ -219,6 +232,10 @@ mod tests {
     fn invalid_values_name_their_field() {
         let cases = [
             ("preset", json!("poster")),
+            ("pixelSize", json!(0)),
+            ("pixelSize", json!(0.5)),
+            ("pixelSize", json!(-1)),
+            ("pixelSize", json!("4")),
             ("detail", json!(3)),
             ("colors", json!(1)),
             ("colors", json!(257)),
@@ -232,6 +249,8 @@ mod tests {
             ("smooth", json!(1.5)),
             ("background", json!("none")),
             ("layout", json!({})),
+            ("seam", json!("overlap")),
+            ("seam", json!(false)),
             ("flat", json!("yes")),
             ("gradients", json!(1)),
             ("maxPaths", json!(0)),

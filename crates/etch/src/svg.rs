@@ -6,7 +6,7 @@ use crate::color::hex;
 use crate::curves::{Curve, P, Seg, Shape, fit, offset_points, sharp_at};
 use crate::gradients::{Geometry, Gradient};
 use crate::mesh::{Mesh, Ref};
-use crate::options::{Background, Layout, Options, Seam, Sizing};
+use crate::options::{Background, Layout, Options, Preset, Seam, Sizing};
 use crate::par;
 use crate::primitives::Primitive;
 use crate::segment::{NONE, Segmentation};
@@ -26,6 +26,9 @@ pub struct Item {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Paint {
     Solid([u8; 3]),
+    /// Semi-transparent solid color (`[r, g, b, a]` with `1..=254` alpha). Opaque solid colors
+    /// use `Solid`.
+    Rgba([u8; 4]),
     /// Index into `Scene::gradients`.
     Gradient(usize),
 }
@@ -47,6 +50,9 @@ pub struct Scene {
     pub height: u32,
     /// Processing-to-source coordinate factor applied on output.
     pub scale: f32,
+    /// Native grid size `(w, h)` when processing coordinates map non-uniformly onto `width × height`
+    /// (used for fractional `Preset::Pixel` grids). `None` when `scale` applies equally to both axes.
+    pub grid: Option<(u32, u32)>,
     /// Paint of the full-canvas backdrop, if any.
     pub background: Option<Paint>,
     pub layers: Vec<Layer>,
@@ -446,6 +452,7 @@ pub fn build_scene(inp: &SceneInput) -> Scene {
         width: inp.width,
         height: inp.height,
         scale: inp.scale,
+        grid: None,
         background,
         layers,
         gradients,
@@ -672,7 +679,16 @@ impl Scene {
     /// Integer view box `[x, y, w, h]` in source pixels: tight around all geometry when
     /// `trim` is set, otherwise the whole image.
     pub fn view_box(&self, trim: bool) -> [i64; 4] {
-        let full = [0, 0, self.width as i64, self.height as i64];
+        let scale = match self.grid.filter(|&(w, h)| w > 0 && h > 0) {
+            Some((w, h)) => [self.width as f32 / w as f32, self.height as f32 / h as f32],
+            None => [self.scale; 2],
+        };
+        self.view_box_at(scale, self.width, self.height, trim)
+    }
+
+    /// `view_box` on a `width` by `height` canvas, multiplying processing coordinates by `scale`.
+    fn view_box_at(&self, scale: [f32; 2], width: u32, height: u32, trim: bool) -> [i64; 4] {
+        let full = [0, 0, width as i64, height as i64];
         if !trim {
             return full;
         }
@@ -707,16 +723,27 @@ impl Scene {
         if !b[0].is_finite() {
             return full;
         }
-        let s = self.scale;
-        let x0 = ((b[0] * s).floor() as i64).max(0);
-        let y0 = ((b[1] * s).floor() as i64).max(0);
-        let x1 = ((b[2] * s).ceil() as i64).min(self.width as i64);
-        let y1 = ((b[3] * s).ceil() as i64).min(self.height as i64);
+        let x0 = ((b[0] * scale[0]).floor() as i64).max(0);
+        let y0 = ((b[1] * scale[1]).floor() as i64).max(0);
+        let x1 = ((b[2] * scale[0]).ceil() as i64).min(width as i64);
+        let y1 = ((b[3] * scale[1]).ceil() as i64).min(height as i64);
         if x1 <= x0 || y1 <= y0 {
             full
         } else {
             [x0, y0, x1 - x0, y1 - y0]
         }
+    }
+
+    /// Whether any item carries a seam stroke or a fractional coordinate (e.g. a half-cell tuck).
+    fn has_pixel_overlap(&self) -> bool {
+        self.layers.iter().flat_map(|l| &l.items).any(|item| {
+            item.stroke.is_some()
+                || item.subpaths.iter().any(|c| {
+                    std::iter::once(c.start)
+                        .chain(c.segs.iter().map(Seg::end))
+                        .any(|[x, y]| x.fract() != 0.0 || y.fract() != 0.0)
+                })
+        })
     }
 
     pub fn to_svg(&self, options: &Options) -> String {
@@ -727,16 +754,37 @@ impl Scene {
             minify,
             ..
         } = *options;
-        let [svx, svy, svw, svh] = self.view_box(trim);
+        let grid = self.grid.filter(|&(w, h)| w > 0 && h > 0);
+        let [svx, svy, svw, svh] = match grid {
+            Some((w, h)) => self.view_box_at([1.0; 2], w, h, trim),
+            None => self.view_box(trim),
+        };
+        // Source pixels per view box unit.
+        let [ux, uy] = grid.map_or([1.0; 2], |(w, h)| {
+            [self.width as f64 / w as f64, self.height as f64 / h as f64]
+        });
+        let (source_w, source_h) = (svw as f64 * ux, svh as f64 * uy);
         let prec = precision.min(4);
         let out_scale = match sizing {
             Sizing::Source => 1.0f64,
             Sizing::Scale(k) if k.is_finite() && k > 0.0 => k as f64,
-            Sizing::Width(w) if w.is_finite() && w > 0.0 => w as f64 / svw as f64,
+            Sizing::Width(w) if w.is_finite() && w > 0.0 => w as f64 / source_w,
             _ => 1.0,
         };
-        let fmt = SvgFmt::new(self.scale as f64 * out_scale, prec, minify);
-        let (vx, vy, vw, vh) = if matches!(sizing, Sizing::Source) || out_scale == 1.0 {
+        let unit = match grid {
+            Some(_) => 1.0,
+            None => self.scale as f64 * out_scale,
+        };
+        let fmt = SvgFmt::new(unit, prec, minify);
+        let q_box = |v: f64| (v * fmt.factor).round() as i64;
+        let w_val = match sizing {
+            Sizing::Width(w) if w.is_finite() && w > 0.0 => w as f64,
+            _ => source_w * out_scale,
+        };
+        let out_size = [w_val, source_h * out_scale].map(|v| q_box(v).max(1));
+        let [out_w, out_h] = out_size.map(|v| fmt_fixed(v, prec));
+        let unscaled = matches!(sizing, Sizing::Source) || out_scale == 1.0;
+        let (vx, vy, vw, vh) = if unscaled || grid.is_some() {
             (
                 svx.to_string(),
                 svy.to_string(),
@@ -744,24 +792,48 @@ impl Scene {
                 svh.to_string(),
             )
         } else {
-            let q_box = |v: f64| (v * fmt.factor).round() as i64;
-            let w_val = match sizing {
-                Sizing::Width(w) if w.is_finite() && w > 0.0 => w as f64,
-                _ => svw as f64 * out_scale,
-            };
-            let h_val = svh as f64 * out_scale;
             (
                 fmt_fixed(q_box(svx as f64 * out_scale), prec),
                 fmt_fixed(q_box(svy as f64 * out_scale), prec),
-                fmt_fixed(q_box(w_val).max(1), prec),
-                fmt_fixed(q_box(h_val).max(1), prec),
+                out_w.clone(),
+                out_h.clone(),
             )
         };
+        // Cells that are not square stretch to fill the canvas instead of being letterboxed.
+        let [w, h] = out_size.map(|v| v as f64 / fmt.factor);
+        let stretched = grid.is_some() && (svw as f64 * h - svh as f64 * w).abs() > 1e-3 * w.max(h);
+        let aspect = if stretched {
+            r#" preserveAspectRatio="none""#
+        } else {
+            ""
+        };
         let nl = fmt.newline();
+        // Abutting pixel-art edges with no overlap (including cutout fallbacks, tiny output
+        // scales where a half-cell tuck rounds away, and multiple semi-transparent layers that
+        // cannot tuck under one another without double-blending) would show seams when
+        // anti-aliased.
+        let semi_abut = self
+            .layers
+            .iter()
+            .filter(|l| matches!(l.paint, Paint::Rgba(_)))
+            .count()
+            >= 2;
+        let abutting = options.preset == Preset::Pixel
+            && (options.layout == Layout::Cutouts
+                || options.seam == Seam::None
+                || options.precision == 0
+                || fmt.scale * fmt.factor < 2.0
+                || semi_abut
+                || !self.has_pixel_overlap());
+        let rendering = if abutting {
+            r#" shape-rendering="crispEdges""#
+        } else {
+            ""
+        };
         let mut out = String::with_capacity(4096);
         let _ = write!(
             out,
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{vw}" height="{vh}" viewBox="{vx} {vy} {vw} {vh}">{nl}"#
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{out_w}" height="{out_h}" viewBox="{vx} {vy} {vw} {vh}"{aspect}{rendering}>{nl}"#
         );
         if !self.gradients.is_empty() {
             out.push_str("<defs>");
@@ -776,25 +848,28 @@ impl Scene {
             out.push_str("<rect");
             fmt.push_position(&mut out, "x", &vx);
             fmt.push_position(&mut out, "y", &vy);
+            let op = fmt.opacity_attr(bg, "fill-opacity");
             let _ = write!(
                 out,
-                r#" width="{vw}" height="{vh}" fill="{}"/>{nl}"#,
+                r#" width="{vw}" height="{vh}" fill="{}"{op}/>{nl}"#,
                 fmt.paint(bg)
             );
         }
-        let mut seen = std::collections::HashMap::<[u8; 3], u32>::new();
+        let mut seen = std::collections::HashMap::<[u8; 4], u32>::new();
         for layer in &self.layers {
             let fill = fmt.paint(layer.paint);
+            let fill_op = fmt.opacity_attr(layer.paint, "fill-opacity");
+            let stroke_op = fmt.opacity_attr(layer.paint, "stroke-opacity");
             // Minified output hangs a lone item's fill on the item itself.
             let grouped = match layer.paint {
-                Paint::Solid(_) if minify && layer.items.len() == 1 => false,
-                Paint::Solid(_) if minify => {
-                    let _ = write!(out, r#"<g fill="{fill}">"#);
+                Paint::Solid(_) | Paint::Rgba(_) if minify && layer.items.len() == 1 => false,
+                Paint::Solid(_) | Paint::Rgba(_) if minify => {
+                    let _ = write!(out, r#"<g fill="{fill}"{fill_op}>"#);
                     true
                 }
                 Paint::Solid(color) => {
                     let h = hex(color);
-                    let k = seen.entry(color).or_default();
+                    let k = seen.entry([color[0], color[1], color[2], 255]).or_default();
                     *k += 1;
                     let id = if *k == 1 {
                         format!("color-{h}")
@@ -804,13 +879,25 @@ impl Scene {
                     let _ = writeln!(out, r#"<g id="{id}" fill="{fill}">"#);
                     true
                 }
+                Paint::Rgba(rgba) => {
+                    let h = hex([rgba[0], rgba[1], rgba[2]]);
+                    let k = seen.entry(rgba).or_default();
+                    *k += 1;
+                    let id = if *k == 1 {
+                        format!("color-{h}-{:02x}", rgba[3])
+                    } else {
+                        format!("color-{h}-{:02x}-{k}", rgba[3])
+                    };
+                    let _ = writeln!(out, r#"<g id="{id}" fill="{fill}"{fill_op}>"#);
+                    true
+                }
                 Paint::Gradient(_) => false,
             };
             // Ungrouped items carry their own fill.
             let own = if grouped {
                 String::new()
             } else {
-                format!(r#" fill="{fill}""#)
+                format!(r#" fill="{fill}"{fill_op}"#)
             };
             for item in &layer.items {
                 if let Some(prim) = item.prim {
@@ -821,7 +908,7 @@ impl Scene {
                 if let Some(w) = item.stroke {
                     let _ = write!(
                         out,
-                        r#"fill="none" stroke="{fill}" stroke-width="{}" stroke-linecap="round" stroke-linejoin="round" "#,
+                        r#"fill="none" stroke="{fill}"{stroke_op} stroke-width="{}" stroke-linecap="round" stroke-linejoin="round" "#,
                         fmt_fixed(fmt.quant(w).max(1), fmt.precision)
                     );
                 } else {
@@ -835,8 +922,16 @@ impl Scene {
                 }
                 out.push_str("d=\"");
                 let mut pen = None;
+                let dot_empty = options.preset == Preset::Pixel && item.stroke.is_some();
                 for c in &item.subpaths {
-                    pen = Some(write_subpath(&mut out, c, item.stroke.is_none(), &fmt, pen));
+                    pen = Some(write_subpath(
+                        &mut out,
+                        c,
+                        item.stroke.is_none(),
+                        dot_empty,
+                        &fmt,
+                        pen,
+                    ));
                 }
                 out.push_str("\"/>");
                 out.push_str(nl);
@@ -906,7 +1001,18 @@ impl SvgFmt {
     fn paint(&self, p: Paint) -> String {
         match p {
             Paint::Solid(c) => self.color(c),
+            Paint::Rgba([r, g, b, _]) => self.color([r, g, b]),
             Paint::Gradient(g) => format!("url(#g{g})"),
+        }
+    }
+
+    /// Leading-space opacity attribute for semi-transparent paints, or empty for opaque paints.
+    fn opacity_attr(&self, p: Paint, attr: &str) -> String {
+        match p {
+            Paint::Rgba([_, _, _, a]) if a < 255 => {
+                format!(r#" {attr}="{}""#, fmt_frac(f32::from(a) / 255.0))
+            }
+            _ => String::new(),
         }
     }
 
@@ -1030,6 +1136,7 @@ fn write_subpath(
     out: &mut String,
     c: &Curve,
     close: bool,
+    dot_empty: bool,
     fmt: &SvgFmt,
     pen: Option<[i64; 2]>,
 ) -> [i64; 2] {
@@ -1067,6 +1174,7 @@ fn write_subpath(
         }
     };
     let mut cur = start;
+    let mut drew = false;
     // Second handle of the previous segment, when it was a cubic.
     let mut prev_handle: Option<[i64; 2]> = None;
     for s in segs {
@@ -1091,6 +1199,7 @@ fn write_subpath(
                     }
                 }
                 prev_handle = None;
+                drew = true;
                 cur = e;
             }
             Seg::Cubic(a, b, p) => {
@@ -1110,6 +1219,7 @@ fn write_subpath(
                     fmt.push(out, v[1] - cur[1]);
                 }
                 prev_handle = Some(b);
+                drew = true;
                 cur = e;
             }
         }
@@ -1118,6 +1228,9 @@ fn write_subpath(
         out.push('z');
         start
     } else {
+        if dot_empty && !drew {
+            out.push_str("h0");
+        }
         cur
     }
 }
@@ -1274,7 +1387,7 @@ mod tests {
         let mut out = String::new();
         let mut pen = None;
         for c in curves {
-            pen = Some(write_subpath(&mut out, c, close, &fmt, pen));
+            pen = Some(write_subpath(&mut out, c, close, false, &fmt, pen));
         }
         out
     }

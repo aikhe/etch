@@ -683,6 +683,7 @@ impl Slots {
     fn paint_tag(&self, paint: Paint) -> u32 {
         match paint {
             Paint::Solid(c) => self.solid(c) as u32,
+            Paint::Rgba([r, g, b, _]) => self.solid([r, g, b]) as u32,
             Paint::Gradient(k) => (self.solids.len() + k) as u32,
         }
     }
@@ -700,6 +701,7 @@ impl Slots {
     fn basis(&self, scene: &Scene, paint: Paint, p: P) -> [(usize, f32); 2] {
         match paint {
             Paint::Solid(c) => [(self.solid(c), 1.0), (usize::MAX, 0.0)],
+            Paint::Rgba([r, g, b, _]) => [(self.solid([r, g, b]), 1.0), (usize::MAX, 0.0)],
             Paint::Gradient(k) => {
                 let g = &scene.gradients[k];
                 let (s, b) = (&g.stops, self.base[k]);
@@ -1119,6 +1121,7 @@ fn normal_band(
         let eval = |p: Paint, pt: P| -> [f64; 3] {
             match p {
                 Paint::Solid(c) => c.map(f64::from),
+                Paint::Rgba([r, g, b, _]) => [r, g, b].map(f64::from),
                 Paint::Gradient(g) => scene.gradients[g].color_at(pt).map(f64::from),
             }
         };
@@ -1288,6 +1291,7 @@ mod tests {
             width: w as u32,
             height: h as u32,
             scale: 1.0,
+            grid: None,
             background: Some(Paint::Solid([230, 230, 230])),
             layers: vec![
                 Layer {
@@ -1361,6 +1365,7 @@ mod tests {
             width: w as u32,
             height: h as u32,
             scale: 1.0,
+            grid: None,
             background: None,
             layers: vec![
                 Layer {

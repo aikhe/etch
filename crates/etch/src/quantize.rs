@@ -167,7 +167,12 @@ pub fn palette(db: &Deblended, opaque: &[bool], p: &Params) -> Vec<[u8; 3]> {
         return vec![[255, 255, 255]];
     }
     let k = p.max_colors.max(2);
-    let min_support = p.min_area.max(4) as f32;
+    // Only `Preset::Pixel` resolves `min_area == 1`; all other presets stay at 2 or higher.
+    let min_support = if p.min_area <= 1 {
+        1.0
+    } else {
+        p.min_area.max(4) as f32
+    };
 
     let mut cents = wu(&pts, k);
     let mut support = lloyd(&pts, &mut cents, 6);
