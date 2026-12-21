@@ -6,7 +6,7 @@ use crate::color::hex;
 use crate::curves::{Curve, P, Seg, Shape, fit, offset_points, sharp_at};
 use crate::gradients::{Geometry, Gradient};
 use crate::mesh::{Mesh, Ref};
-use crate::options::{Background, Layout, Options, Preset, Seam, Sizing};
+use crate::options::{Background, Detail, Layout, Options, Preset, Seam, Sizing};
 use crate::par;
 use crate::primitives::Primitive;
 use crate::segment::{NONE, Segmentation};
@@ -746,7 +746,24 @@ impl Scene {
         })
     }
 
+    /// Dense curves often take fewer bytes as integer grid steps under a shared
+    /// scale. Whole-pixel paths can grow instead, so keep the shorter encoding.
     pub fn to_svg(&self, options: &Options) -> String {
+        let plain = self.serialize(options, false);
+        if options.preset == Preset::Photo
+            && options.detail == Some(Detail::Ultra)
+            && options.precision > 0
+            && self.grid.is_none()
+        {
+            let packed = self.serialize(options, true);
+            if packed.len() < plain.len() {
+                return packed;
+            }
+        }
+        plain
+    }
+
+    fn serialize(&self, options: &Options, packed: bool) -> String {
         let Options {
             trim,
             precision,
@@ -835,11 +852,28 @@ impl Scene {
             out,
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="{out_w}" height="{out_h}" viewBox="{vx} {vy} {vw} {vh}"{aspect}{rendering}>{nl}"#
         );
+        // Keep the same quantization factor. Only the decimal point moves.
+        let (fmt, vx, vy, vw, vh) = if packed {
+            let _ = write!(out, r#"<g transform="scale({})">{nl}"#, fmt_fixed(1, prec));
+            (
+                SvgFmt {
+                    precision: 0,
+                    ..fmt
+                },
+                q_box(svx as f64 * out_scale).to_string(),
+                q_box(svy as f64 * out_scale).to_string(),
+                out_size[0].to_string(),
+                out_size[1].to_string(),
+            )
+        } else {
+            (fmt, vx, vy, vw, vh)
+        };
         if !self.gradients.is_empty() {
             out.push_str("<defs>");
             out.push_str(nl);
+            let mut templates = packed.then(GradientTemplates::default);
             for (k, g) in self.gradients.iter().enumerate() {
-                write_gradient(&mut out, k, g, &fmt);
+                write_gradient(&mut out, k, g, &fmt, templates.as_mut());
             }
             out.push_str("</defs>");
             out.push_str(nl);
@@ -941,6 +975,10 @@ impl Scene {
                 out.push_str(nl);
             }
         }
+        if packed {
+            out.push_str("</g>");
+            out.push_str(nl);
+        }
         out.push_str("</svg>");
         out.push_str(nl);
         out
@@ -950,7 +988,7 @@ impl Scene {
 struct SvgFmt {
     /// Work-space pixel to output SVG unit scale.
     scale: f64,
-    /// `10^precision` fixed-point multiplier.
+    /// Fixed-point multiplier, retained when a group scale supplies the decimal point.
     factor: f64,
     precision: u8,
     minify: bool,
@@ -1024,16 +1062,51 @@ impl SvgFmt {
     }
 }
 
+#[derive(Default)]
+struct GradientTemplates {
+    linear: Option<usize>,
+    radial: Option<usize>,
+}
+
+impl GradientTemplates {
+    /// Reuse user-space units and the radial unit circle. A focal template
+    /// would also pass its focus to every centered radial that omits it.
+    fn reference(&mut self, k: usize, geometry: Geometry) -> Option<String> {
+        let (slot, reusable) = match geometry {
+            Geometry::Linear { .. } => (&mut self.linear, true),
+            Geometry::Radial { focus, .. } => (&mut self.radial, focus == [0.0; 2]),
+        };
+        if let Some(i) = slot {
+            return Some(format!(r##"href="#g{i}""##));
+        }
+        if reusable {
+            *slot = Some(k);
+        }
+        None
+    }
+}
+
 /// Writes gradient `k` in user space. Bounding-box units would hinge on how a renderer
 /// measures cubic bounds (tight in browsers, control points in resvg).
-fn write_gradient(out: &mut String, k: usize, g: &Gradient, fmt: &SvgFmt) {
+fn write_gradient(
+    out: &mut String,
+    k: usize,
+    g: &Gradient,
+    fmt: &SvgFmt,
+    templates: Option<&mut GradientTemplates>,
+) {
     debug_assert!(g.offsets_valid(), "gradient {k}: {:?}", g.stops);
     let n = |v: f32| fmt.num(v);
+    let packed = templates.is_some();
+    let href = templates.and_then(|t| t.reference(k, g.geometry));
     match g.geometry {
         Geometry::Linear { from, to } => {
+            let attrs = href
+                .as_deref()
+                .unwrap_or(r#"gradientUnits="userSpaceOnUse""#);
             let _ = write!(
                 out,
-                r#"<linearGradient id="g{k}" gradientUnits="userSpaceOnUse" x1="{}" y1="{}" x2="{}" y2="{}">"#,
+                r#"<linearGradient id="g{k}" {attrs} x1="{}" y1="{}" x2="{}" y2="{}">"#,
                 n(from[0]),
                 n(from[1]),
                 n(to[0]),
@@ -1048,6 +1121,9 @@ fn write_gradient(out: &mut String, k: usize, g: &Gradient, fmt: &SvgFmt) {
             // The unit circle maps onto the ellipse through gradientTransform, so the focus,
             // already in unit circle coordinates, is written unscaled.
             let m = [a[0], a[1], b[0], b[1], center[0], center[1]];
+            let attrs = href
+                .as_deref()
+                .unwrap_or(r#"gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1""#);
             let focal = if focus == [0.0; 2] {
                 String::new()
             } else {
@@ -1059,18 +1135,17 @@ fn write_gradient(out: &mut String, k: usize, g: &Gradient, fmt: &SvgFmt) {
             };
             let _ = write!(
                 out,
-                r#"<radialGradient id="g{k}" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1"{focal} gradientTransform="matrix({})">"#,
+                r#"<radialGradient id="g{k}" {attrs}{focal} gradientTransform="matrix({})">"#,
                 m.map(n).join(" ")
             );
         }
     }
     for stop in &g.stops {
-        let _ = write!(
-            out,
-            r#"<stop offset="{}" stop-color="{}"/>"#,
-            fmt_frac(stop.offset),
-            fmt.color(stop.rgb())
-        );
+        out.push_str("<stop");
+        if !packed || stop.offset != 0.0 {
+            let _ = write!(out, r#" offset="{}""#, fmt_frac(stop.offset));
+        }
+        let _ = write!(out, r#" stop-color="{}"/>"#, fmt.color(stop.rgb()));
     }
     out.push_str(match g.geometry {
         Geometry::Linear { .. } => "</linearGradient>",
@@ -1365,13 +1440,18 @@ mod tests {
             },
             stops: Vec::new(),
         };
-        let written = |focus| {
+        let fmt = SvgFmt::new(2.0, 2, false);
+        let mut templates = GradientTemplates::default();
+        let mut written = |k, focus| {
             let mut out = String::new();
-            write_gradient(&mut out, 0, &radial(focus), &SvgFmt::new(2.0, 2, false));
+            write_gradient(&mut out, k, &radial(focus), &fmt, Some(&mut templates));
             out
         };
-        assert!(written([0.25, -0.5]).contains(r#" r="1" fx=".25" fy="-.5" "#));
-        assert!(!written([0.0; 2]).contains("fx="));
+        assert!(written(0, [0.25, -0.5]).contains(r#" r="1" fx=".25" fy="-.5" "#));
+        let centered = written(1, [0.0; 2]);
+        assert!(!centered.contains("fx=") && !centered.contains("href="));
+        assert!(written(2, [0.0; 2]).contains(r##"href="#g1""##));
+        assert!(written(3, [0.25, -0.5]).contains(r##"href="#g1" fx=".25" fy="-.5""##));
     }
 
     fn curve(start: P, segs: &[Seg]) -> Curve {
@@ -1590,6 +1670,53 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn packed_paths_use_the_same_rounded_grid_and_view_box() {
+        let path = curve(
+            [10.125, 20.25],
+            &[Seg::Cubic([12.375, 13.875], [18.625, 24.375], [27.125, 15.375]); 16],
+        );
+        let scene = Scene {
+            width: 32,
+            height: 32,
+            scale: 1.0,
+            grid: None,
+            background: Some(Paint::Solid([255; 3])),
+            layers: vec![Layer {
+                paint: Paint::Solid([0; 3]),
+                items: vec![Item {
+                    subpaths: vec![path],
+                    evenodd: false,
+                    stroke: None,
+                    prim: None,
+                }],
+            }],
+            gradients: vec![],
+            palette: vec![],
+        };
+        let opts = Options {
+            preset: Preset::Photo,
+            detail: Some(Detail::Ultra),
+            precision: 2,
+            sizing: Sizing::Width(40.0),
+            ..Options::default()
+        };
+        let svg = scene.to_svg(&opts);
+        assert!(svg.contains(r#"viewBox="0 0 40 40""#));
+        assert!(svg.contains(r#"<g transform="scale(.01)">"#));
+        assert!(svg.contains(r#"width="4000" height="4000""#));
+        fn data(svg: &str) -> &str {
+            svg.split(" d=\"")
+                .nth(1)
+                .unwrap()
+                .split('"')
+                .next()
+                .unwrap()
+        }
+        let plain = scene.serialize(&opts, false);
+        assert_eq!(parse(data(&svg), 0), parse(data(&plain), 2));
     }
 
     #[test]
