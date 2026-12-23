@@ -200,7 +200,7 @@ fn build(image: &Image, options: &Options) -> (Scene, Stats, Timer) {
     let mut deblended = quantize::deblend(&raster);
     let palette = quantize::palette(&deblended, &raster.opaque, &params);
     if params.fine_detail {
-        deblended.restore_edge_coverage(&raster);
+        deblended.restore_edge_coverage(&raster, &palette);
     }
     timer.lap("quantize");
 
@@ -213,7 +213,11 @@ fn build(image: &Image, options: &Options) -> (Scene, Stats, Timer) {
     } else {
         vec![None; seg.regions.len()]
     };
-    let palette = segment::compact(&mut seg, &palette);
+    let mut palette = segment::compact(&mut seg, &palette);
+    if params.fine_detail {
+        let limit = params.max_colors;
+        segment::own_colors(&mut seg, &mut palette, &deblended.rgb, &fills, limit);
+    }
 
     let mesh = mesh::build(&seg);
     timer.lap("mesh");

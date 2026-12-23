@@ -2,6 +2,7 @@
 //! adjacency, and speck absorption.
 
 use crate::color::{LumaChroma, to_luma_chroma};
+use crate::gradients::Gradient;
 use crate::options::Params;
 use crate::par;
 use crate::preprocess::Raster;
@@ -482,6 +483,53 @@ pub fn compact(seg: &mut Segmentation, palette: &[[u8; 3]]) -> Vec<[u8; 3]> {
     out
 }
 
+/// RGB distance from its palette color at which a region earns its own.
+const OWN_COLOR_GAP: f32 = 24.0;
+
+/// Gives flat regions that their palette color misrepresents a color of their own, worst total
+/// error first, while the palette has room. Without it a tiny highlight takes the nearest
+/// color of some unrelated area, such as skin for a glint in an eye. `colors` are deblended,
+/// so the anti-aliasing of a thin line does not dilute its color.
+pub fn own_colors(
+    seg: &mut Segmentation,
+    palette: &mut Vec<[u8; 3]>,
+    colors: &[[u8; 3]],
+    fills: &[Option<Gradient>],
+    max_colors: usize,
+) {
+    let mut sums = vec![[0u64; 3]; seg.regions.len()];
+    for (&r, c) in seg.region.iter().zip(colors) {
+        if r != NONE {
+            for (sum, &v) in sums[r as usize].iter_mut().zip(c) {
+                *sum += u64::from(v);
+            }
+        }
+    }
+    let mut misfits: Vec<(f32, usize, [u8; 3])> = Vec::new();
+    for (r, reg) in seg.regions.iter().enumerate() {
+        if fills[r].is_some() {
+            continue;
+        }
+        let area = reg.area as f32;
+        let mean = sums[r].map(|v| (v as f32 / area).round() as u8);
+        let current = palette[reg.label as usize];
+        let gap_sq: f32 = mean
+            .iter()
+            .zip(current)
+            .map(|(&a, b)| f32::from(a.abs_diff(b)).powi(2))
+            .sum();
+        if gap_sq > OWN_COLOR_GAP * OWN_COLOR_GAP {
+            misfits.push((gap_sq * area, r, mean));
+        }
+    }
+    misfits.sort_by(|a, b| b.0.total_cmp(&a.0));
+    misfits.truncate(max_colors.saturating_sub(palette.len()));
+    for (_, r, mean) in misfits {
+        seg.regions[r].label = palette.len() as u16;
+        palette.push(mean);
+    }
+}
+
 /// Contrast-sensitive Potts weights to the right (`h`) and down (`v`) neighbor.
 fn edge_weights(
     lc: &[LumaChroma],
@@ -854,6 +902,30 @@ mod tests {
     fn run(r: &Raster, pal: &[[u8; 3]], preset: Preset) -> Segmentation {
         let p = Params::resolve(preset, &Options::default());
         segment(r, r, &deblend(r), pal, &p)
+    }
+
+    #[test]
+    fn misrepresented_regions_get_their_own_color_within_the_limit() {
+        // Paper, a near match, then a small and a large glint that share the paper's label.
+        let labels = [0, 0, 1, 0, 1, 0, 0];
+        let colors = [220, 220, 40, 100, 40, 100, 100].map(|v| [v; 3]);
+        let trace = |max_colors| {
+            let (region, regions) = components(&labels, 7, 1);
+            let mut seg = Segmentation {
+                width: 7,
+                height: 1,
+                region,
+                regions,
+            };
+            let fills = vec![None; seg.regions.len()];
+            let mut palette = vec![[215; 3], [40; 3]];
+            own_colors(&mut seg, &mut palette, &colors, &fills, max_colors);
+            let at = |x: usize| palette[seg.regions[seg.region[x] as usize].label as usize];
+            [0, 3, 5].map(at)
+        };
+        assert_eq!(trace(4), [[215; 3], [100; 3], [100; 3]]);
+        assert_eq!(trace(3), [[215; 3], [215; 3], [100; 3]]);
+        assert_eq!(trace(2), [[215; 3]; 3]);
     }
 
     #[test]
