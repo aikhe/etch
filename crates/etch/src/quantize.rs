@@ -12,17 +12,53 @@ pub struct Deblended {
     pub blend: Vec<bool>,
 }
 
+/// Farthest a restored pixel moves from its snapped color, in RGB distance. Past this, half
+/// the coverage of a hard edge reads as a third color between its two sides.
+const RESTORE_REACH: f32 = 50.0;
+/// RGB error a palette color may add to a restored pixel before it counts as unrelated.
+const RESTORE_TOLERANCE: f32 = 8.0;
+
 impl Deblended {
     /// Full snapping keeps anti-alias colors out of the palette, but can
     /// erase a fine highlight when both edges fit inside the sampling window.
-    /// For labeling, retain half the measured coverage of each blend pixel.
-    pub fn restore_edge_coverage(&mut self, raster: &Raster) {
-        for ((rgb, &blend), src) in self.rgb.iter_mut().zip(&self.blend).zip(&raster.rgb) {
-            if blend {
-                *rgb = [0, 1, 2].map(|k| (rgb[k] as u16 + src[k] as u16).div_ceil(2) as u8);
+    /// For labeling, retain up to half the measured coverage of each blend pixel,
+    /// unless that would hand the pixel to an unrelated palette color.
+    pub fn restore_edge_coverage(&mut self, raster: &Raster, palette: &[[u8; 3]]) {
+        let pal: Vec<LumaChroma> = palette.iter().map(|&c| LumaChroma::from_rgb8(c)).collect();
+        let label = |c| palette[nearest(&pal, LumaChroma::from_rgb8(c)).0];
+        let (w, blend) = (raster.width, &self.blend);
+        par::chunks_mut(&mut self.rgb, w, |y, row| {
+            for (x, rgb) in row.iter_mut().enumerate() {
+                let i = y * w + x;
+                if !blend[i] {
+                    continue;
+                }
+                let (snapped, src) = (rgb.map(f32::from), raster.rgb[i].map(f32::from));
+                let coverage = sub(src, snapped);
+                let t = (RESTORE_REACH / dot(coverage, coverage).sqrt()).min(0.5);
+                let restored = [0, 1, 2].map(|k| (snapped[k] + t * coverage[k]).round());
+                let candidate = restored.map(|v| v as u8);
+                let color = label(candidate);
+                if color == label(*rgb) || represents(color.map(f32::from), restored, src, snapped)
+                {
+                    *rgb = candidate;
+                }
             }
-        }
+        });
     }
+}
+
+/// Whether a palette color can stand in for a restored pixel: it lies close to the pixel, or
+/// tints the source hardly more than the snapped color already did. Tint ignores brightness,
+/// so a sparse ramp still passes while a brown line pixel cannot turn red.
+fn represents(color: [f32; 3], restored: [f32; 3], src: [f32; 3], snapped: [f32; 3]) -> bool {
+    let tint = |a, b| {
+        let [r, g, b] = sub(a, b);
+        r.max(g).max(b) - r.min(g).min(b)
+    };
+    let miss = sub(color, restored);
+    dot(miss, miss) <= RESTORE_TOLERANCE * RESTORE_TOLERANCE
+        || tint(color, src) <= tint(src, snapped) + RESTORE_TOLERANCE
 }
 
 const DIRS: [(isize, isize); 4] = [(1, 0), (0, 1), (1, 1), (1, -1)];
@@ -526,9 +562,25 @@ mod tests {
             rgb: vec![[250, 80, 20], [210, 120, 61]],
             blend: vec![true, false],
         };
-        db.restore_edge_coverage(&src);
+        db.restore_edge_coverage(&src, &[[250, 80, 20], [230, 100, 41]]);
         assert_eq!(db.rgb, [[230, 100, 41], [210, 120, 61]]);
         assert_eq!(src.rgb[0], [210, 120, 61]);
+    }
+
+    #[test]
+    fn partial_coverage_needs_a_related_palette_color() {
+        // A dark line pixel whose half-restored color is [130, 52, 41].
+        let (dark, src) = ([111, 32, 26], [148, 71, 56]);
+        let restore = |other| {
+            let mut db = Deblended {
+                rgb: vec![dark],
+                blend: vec![true],
+            };
+            db.restore_edge_coverage(&raster(1, 1, |_, _| src), &[dark, other]);
+            db.rgb[0]
+        };
+        assert_eq!(restore([133, 55, 44]), [130, 52, 41]);
+        assert_eq!(restore([150, 40, 20]), dark, "red is not on the edge");
     }
 
     #[test]

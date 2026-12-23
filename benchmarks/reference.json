@@ -28,18 +28,18 @@
       ]
     },
     "errors": {
-      "full": 4.27836,
-      "edges": 16.44933,
-      "rim": 4.13441,
-      "glints": 5.64588
+      "full": 4.13401,
+      "edges": 15.97871,
+      "rim": 4.14287,
+      "glints": 3.61474
     },
-    "bytes": 22354,
+    "bytes": 19331,
     "stats": {
-      "colors": 23,
-      "regions": 105,
-      "paths": 104,
-      "cubic": 430,
-      "line": 368,
+      "colors": 26,
+      "regions": 100,
+      "paths": 99,
+      "cubic": 394,
+      "line": 341,
       "gradients": 17
     }
   },
@@ -72,19 +72,19 @@
       ]
     },
     "errors": {
-      "full": 3.07397,
-      "edges": 9.01096,
+      "full": 2.98075,
+      "edges": 8.7353,
       "tip": 4.87913,
-      "leaves": 5.32351
+      "leaves": 4.69659
     },
-    "bytes": 11310,
+    "bytes": 9707,
     "stats": {
       "colors": 22,
       "regions": 28,
       "paths": 28,
-      "cubic": 178,
-      "line": 81,
-      "gradients": 16
+      "cubic": 173,
+      "line": 82,
+      "gradients": 15
     }
   },
   "ramps": {
@@ -198,7 +198,7 @@
       "full": 2.11841,
       "edges": 13.46823
     },
-    "bytes": 7069,
+    "bytes": 6189,
     "stats": {
       "colors": 10,
       "regions": 14,
@@ -228,7 +228,7 @@
       "full": 3.96332,
       "edges": 14.0119
     },
-    "bytes": 34272,
+    "bytes": 30365,
     "stats": {
       "colors": 22,
       "regions": 112,
@@ -257,7 +257,7 @@
       "full": 2.32442,
       "edges": 13.41808
     },
-    "bytes": 10943,
+    "bytes": 9682,
     "stats": {
       "colors": 16,
       "regions": 24,
@@ -284,10 +284,10 @@
     ],
     "boxes": {},
     "errors": {
-      "full": 4.13797,
-      "edges": 14.58868
+      "full": 4.13815,
+      "edges": 14.59026
     },
-    "bytes": 53064,
+    "bytes": 46863,
     "stats": {
       "colors": 35,
       "regions": 169,
@@ -313,10 +313,10 @@
     ],
     "boxes": {},
     "errors": {
-      "full": 2.01501,
+      "full": 2.01502,
       "edges": 13.16196
     },
-    "bytes": 12536,
+    "bytes": 10857,
     "stats": {
       "colors": 15,
       "regions": 21,
@@ -343,10 +343,10 @@
     ],
     "boxes": {},
     "errors": {
-      "full": 4.12217,
+      "full": 4.12215,
       "edges": 14.49519
     },
-    "bytes": 56442,
+    "bytes": 50225,
     "stats": {
       "colors": 36,
       "regions": 198,

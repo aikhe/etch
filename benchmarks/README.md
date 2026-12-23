@@ -6,7 +6,7 @@ From the repository root, run the suite with Rust and [uv](https://docs.astral.s
 uv run benchmarks/pipeline.py
 ```
 
-The runner builds the locked release CLI, rasterizes the example artwork with resvg, traces each PNG, then renders the SVG at source resolution with the same renderer. Each case gets one warm-up and three measured CLI invocations. Every invocation must produce identical SVG bytes for that binary. The comparison uses the checked-in [reference](reference.json), recorded on Etch `cdf628b`. The command exits nonzero for a failed check.
+The runner builds the locked release CLI, rasterizes the example artwork with resvg, traces each PNG, then renders the SVG at source resolution with the same renderer. Each case gets one warm-up and three measured CLI invocations. Every invocation must produce identical SVG bytes for that binary. The comparison uses the checked-in [reference](reference.json), which is re-recorded with each intentional engine change. The command exits nonzero for a failed check.
 
 Find the summary in `target/pipeline/report.md`, the measurements in `results.json` and the PNGs and SVGs alongside them. Use `--out PATH` to keep a separate run. The GitHub workflow uploads the built-in examples and report even on a regression.
 
