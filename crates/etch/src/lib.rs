@@ -408,17 +408,13 @@ mod tests {
         let worst_gap = |scene: &svg::Scene| {
             let px = render(scene, 24, 16);
             // Interior pixels of the two-color block must be fully covered.
-            let mut worst = (0f32, 0, 0);
+            let mut worst = 0f32;
             for y in 4..12 {
                 for x in 4..20 {
-                    let g = 1.0 - px[y * 24 + x][3];
-                    if g > worst.0 {
-                        worst = (g, x, y);
-                    }
+                    worst = worst.max(1.0 - px[y * 24 + x][3]);
                 }
             }
-            eprintln!("worst {worst:?}");
-            worst.0
+            worst
         };
         let (stacked, ..) = build(&img, &opts(Layout::Stacked));
         let (cutouts, ..) = build(&img, &opts(Layout::Cutouts));
