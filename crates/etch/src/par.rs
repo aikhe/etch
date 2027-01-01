@@ -32,6 +32,28 @@ pub fn map_range<R: Send>(n: usize, f: impl Fn(usize) -> R + Sync + Send) -> Vec
     }
 }
 
+/// `map_range` for a few items of very different `size`, started largest first so a big one
+/// never runs alone at the end.
+pub fn map_largest_first<R: Send>(
+    n: usize,
+    size: impl Fn(usize) -> usize,
+    f: impl Fn(usize) -> R + Sync + Send,
+) -> Vec<R> {
+    #[cfg(feature = "parallel")]
+    {
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by_cached_key(|&i| std::cmp::Reverse(size(i)));
+        let mut out: Vec<(usize, R)> = order.into_iter().par_bridge().map(|i| (i, f(i))).collect();
+        out.sort_unstable_by_key(|&(i, _)| i);
+        out.into_iter().map(|(_, r)| r).collect()
+    }
+    #[cfg(not(feature = "parallel"))]
+    {
+        let _ = size;
+        (0..n).map(f).collect()
+    }
+}
+
 /// Splits `0..n` into contiguous blocks and maps each block range, preserving order.
 pub fn map_blocks<R: Send>(
     n: usize,
